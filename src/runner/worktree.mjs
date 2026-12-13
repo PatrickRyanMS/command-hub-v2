@@ -1,0 +1,132 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+async function runGit(args, cwd) {
+  const { stdout, stderr } = await execFileAsync("git", args, {
+    cwd,
+    windowsHide: true,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return { stdout: stdout.trimEnd(), stderr: stderr.trimEnd() };
+}
+
+export async function isGitRepo(repoPath) {
+  if (!repoPath || !existsSync(repoPath)) return false;
+  try {
+    const { stdout } = await runGit(["rev-parse", "--is-inside-work-tree"], repoPath);
+    return stdout.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
+export async function createLaneWorktree({ repoPath, worktreesRoot, laneId, baseBranch = "main" }) {
+  const absRepo = resolve(repoPath);
+  if (!(await isGitRepo(absRepo))) {
+    throw new Error(`Project path is not a Git repository: ${absRepo}`);
+  }
+  const safeId = String(laneId).replace(/[^a-zA-Z0-9._-]+/g, "-");
+  const absWorktrees = resolve(worktreesRoot);
+  mkdirSync(absWorktrees, { recursive: true });
+  const worktreePath = join(absWorktrees, safeId);
+  const branch = `hub/${safeId}`;
+
+  if (existsSync(worktreePath)) {
+    return { worktreePath, branch, reused: true };
+  }
+
+  // Resolve base ref (prefer local baseBranch, fall back to HEAD).
+  let startPoint = baseBranch;
+  try {
+    await runGit(["rev-parse", "--verify", baseBranch], absRepo);
+  } catch {
+    startPoint = "HEAD";
+  }
+
+  try {
+    await runGit(["worktree", "add", "-b", branch, worktreePath, startPoint], absRepo);
+  } catch (err) {
+    // If branch already exists, attach worktree to existing branch.
+    if (/already exists/i.test(err.stderr || err.message)) {
+      await runGit(["worktree", "add", worktreePath, branch], absRepo);
+    } else {
+      throw err;
+    }
+  }
+  return { worktreePath, branch, reused: false };
+}
+
+export async function getWorktreeDiff(worktreePath) {
+  if (!worktreePath || !existsSync(worktreePath)) {
+    return { status: "", diff: "", changedFiles: [] };
+  }
+  const [statusRes, diffRes, cachedRes] = await Promise.all([
+    runGit(["status", "--short"], worktreePath),
+    runGit(["diff"], worktreePath),
+    runGit(["diff", "--cached"], worktreePath),
+  ]);
+  const changedFiles = statusRes.stdout
+    ? statusRes.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.length > 3)
+        .map((line) => line.slice(3).trim())
+    : [];
+  const combinedDiff = [cachedRes.stdout, diffRes.stdout].filter(Boolean).join("\n");
+  return {
+    status: statusRes.stdout,
+    diff: combinedDiff,
+    changedFiles,
+  };
+}
+
+export async function removeLaneWorktree({ repoPath, worktreePath }) {
+  if (!worktreePath || !existsSync(worktreePath)) return { removed: false };
+  await runGit(["worktree", "remove", "--force", worktreePath], resolve(repoPath));
+  return { removed: true };
+}
+
+/**
+ * Commits all changes in a lane worktree, merges the branch into targetBranch,
+ * and cleans up the isolated worktree and temporary hub/* branch.
+ */
+export async function commitAndMergeWorktree({
+  repoPath,
+  worktreePath,
+  branch,
+  targetBranch = "main",
+  commitMessage,
+  issueNumber = null,
+  push = true,
+}) {
+  const absRepo = resolve(repoPath);
+  const diff = await getWorktreeDiff(worktreePath);
+  if (!diff.changedFiles.length) {
+    throw new Error("Refusing to ship: worktree has no changed files.");
+  }
+  const closingTrailer = issueNumber ? `\n\nCloses #${issueNumber}` : "";
+  await runGit(["add", "-A"], worktreePath);
+  await runGit(["commit", "-m", `${commitMessage}${closingTrailer}`], worktreePath);
+  const { stdout: sha } = await runGit(["rev-parse", "--short", "HEAD"], worktreePath);
+
+  // Merge into targetBranch in the main repository checkout
+  await runGit(["checkout", targetBranch], absRepo);
+  await runGit(["merge", "--no-ff", branch, "-m", `Merge ${branch}: ${commitMessage}${closingTrailer}`], absRepo);
+  await removeLaneWorktree({ repoPath: absRepo, worktreePath }).catch(() => {});
+  await runGit(["branch", "-d", branch], absRepo).catch(() => {});
+
+  let pushed = false;
+  let pushError = null;
+  if (push) {
+    try {
+      await runGit(["push", "origin", targetBranch], absRepo);
+      pushed = true;
+    } catch (err) {
+      pushError = err.stderr?.trim() || err.message || "git push failed";
+    }
+  }
+  return { merged: true, pushed, pushError, commitSha: sha.trim(), branch, targetBranch, files: diff.changedFiles };
+}

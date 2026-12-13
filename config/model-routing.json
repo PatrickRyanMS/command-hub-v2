@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "budgets": {
+    "microsoftMonthlyUsd": 4000,
+    "warnPercent": 75,
+    "criticalPercent": 90
+  },
+  "policies": {
+    "requireCrossFamilyReview": true,
+    "swapFamiliesOnBugFix": true,
+    "maxReviewRounds": 3,
+    "escalateAfterFailures": 2,
+    "defaultEffort": "medium",
+    "elevatedEffort": "high",
+    "contextWarnPercent": 60,
+    "contextStopPercent": 70,
+    "maxHandoffBytes": 4096
+  },
+  "retiredModels": [
+    "gpt-5.6-terra",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-4-argon"
+  ],
+  "toolProfiles": {
+    "coordinator": {
+      "description": "Orchestrator chat and lane coordination; delegates coding, testing, and heavy reads.",
+      "writeAccess": "none"
+    },
+    "worktree-worker": {
+      "description": "Scoped implementation and test execution inside a single isolated Git worktree.",
+      "writeAccess": "worktree"
+    },
+    "read-only-reviewer": {
+      "description": "Independent cross-family code and diff reviewer with read-only access.",
+      "writeAccess": "none"
+    },
+    "clarity-editor": {
+      "description": "Plain-language status, summary, and weekly-update editor with no shell or file writes.",
+      "writeAccess": "none"
+    }
+  },
+  "models": {
+    "gemini-4-neon": {
+      "provider": "google",
+      "family": "gemini",
+      "tier": "frontier",
+      "contextWindowTokens": 983040,
+      "pricingPerMillion": { "input": 3.5, "output": 14.0, "cacheRead": 0.35, "cacheWrite": 3.5 }
+    },
+    "claude-opus-5.5": {
+      "provider": "anthropic",
+      "family": "claude",
+      "tier": "frontier",
+      "contextWindowTokens": 200000,
+      "pricingPerMillion": { "input": 15.0, "output": 75.0, "cacheRead": 1.5, "cacheWrite": 18.75 }
+    },
+    "gpt-6.1-terra": {
+      "provider": "openai",
+      "family": "gpt",
+      "tier": "worker",
+      "contextWindowTokens": 256000,
+      "pricingPerMillion": { "input": 2.0, "output": 8.0, "cacheRead": 0.2, "cacheWrite": 2.0 }
+    },
+    "mai-code-2": {
+      "provider": "microsoft",
+      "family": "mai",
+      "tier": "worker",
+      "contextWindowTokens": 256000,
+      "pricingPerMillion": { "input": 1.5, "output": 6.0, "cacheRead": 0.15, "cacheWrite": 1.5 }
+    },
+    "mai-code-2-flash": {
+      "provider": "microsoft",
+      "family": "mai",
+      "tier": "worker",
+      "contextWindowTokens": 256000,
+      "pricingPerMillion": { "input": 0.6, "output": 2.4, "cacheRead": 0.06, "cacheWrite": 0.6 }
+    },
+    "gemini-4-hydrogen": {
+      "provider": "google",
+      "family": "gemini",
+      "tier": "worker",
+      "contextWindowTokens": 256000,
+      "pricingPerMillion": { "input": 1.25, "output": 5.0, "cacheRead": 0.125, "cacheWrite": 1.25 }
+    },
+    "gemini-4-carbon": {
+      "provider": "google",
+      "family": "gemini",
+      "tier": "frontier",
+      "contextWindowTokens": 512000,
+      "pricingPerMillion": { "input": 5.0, "output": 20.0, "cacheRead": 0.5, "cacheWrite": 5.0 }
+    },
+    "gpt-6.2-astra": {
+      "provider": "openai",
+      "family": "gpt",
+      "tier": "frontier",
+      "contextWindowTokens": 256000,
+      "pricingPerMillion": { "input": 10.0, "output": 40.0, "cacheRead": 1.0, "cacheWrite": 10.0 }
+    },
+    "gpt-6-luna": {
+      "provider": "openai",
+      "family": "gpt",
+      "tier": "routine",
+      "contextWindowTokens": 128000,
+      "pricingPerMillion": { "input": 0.25, "output": 1.0, "cacheRead": 0.025, "cacheWrite": 0.25 }
+    },
+    "gpt-5.6-luna": {
+      "provider": "openai",
+      "family": "gpt",
+      "tier": "routine",
+      "contextWindowTokens": 128000,
+      "pricingPerMillion": { "input": 0.2, "output": 0.8, "cacheRead": 0.02, "cacheWrite": 0.2 }
+    }
+  },
+  "roles": {
+    "coordinator": {
+      "label": "Coordinator",
+      "toolProfile": "coordinator",
+      "models": ["gemini-4-neon", "claude-opus-5.5"]
+    },
+    "implementation": {
+      "label": "Implementation",
+      "toolProfile": "worktree-worker",
+      "models": ["gpt-6.1-terra", "mai-code-2", "gemini-4-hydrogen"]
+    },
+    "review": {
+      "label": "Cross-Family Review",
+      "toolProfile": "read-only-reviewer",
+      "models": ["mai-code-2-flash", "gemini-4-hydrogen", "gpt-6.1-terra"]
+    },
+    "routine": {
+      "label": "Mechanical / Routine",
+      "toolProfile": "clarity-editor",
+      "models": ["gpt-6-luna", "gpt-5.6-luna"]
+    },
+    "clarity": {
+      "label": "Clarity Editor",
+      "toolProfile": "clarity-editor",
+      "models": ["gpt-6-luna", "gpt-5.6-luna"]
+    },
+    "audit": {
+      "label": "Deep Audit / Escalation",
+      "toolProfile": "read-only-reviewer",
+      "models": ["gemini-4-carbon", "gpt-6.2-astra"]
+    }
+  }
+}

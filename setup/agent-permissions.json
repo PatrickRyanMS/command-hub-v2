@@ -1,0 +1,50 @@
+{
+  "locations": {
+    "REPLACE_WITH_YOUR_REPO_GIT_ROOT": {
+      "tool_approvals": [
+        {
+          "kind": "commands",
+          "commandIdentifiers": [
+            "gh auth status",
+            "gh issue:*",
+            "gh project:*",
+            "git add:*",
+            "git branch:*",
+            "git commit:*",
+            "git config:*",
+            "git diff:*",
+            "git fetch:*",
+            "git log:*",
+            "git ls-files:*",
+            "git ls-tree:*",
+            "git pull:*",
+            "git push:*",
+            "git rebase:*",
+            "git remote:*",
+            "git rev-list:*",
+            "git rev-parse:*",
+            "git show:*",
+            "git stash:*",
+            "git status:*",
+            "git switch:*",
+            "git worktree:*",
+            "node:*",
+            "npm audit:*",
+            "npm outdated:*",
+            "npm view:*"
+          ]
+        },
+        { "kind": "mcp", "serverName": "hub-tools", "toolName": "hub_issue_find" },
+        { "kind": "mcp", "serverName": "hub-tools", "toolName": "hub_issue_get" },
+        { "kind": "mcp", "serverName": "hub-tools", "toolName": "hub_issue_create" },
+        { "kind": "mcp", "serverName": "hub-tools", "toolName": "hub_issue_comment" },
+        { "kind": "mcp", "serverName": "hub-tools", "toolName": "hub_issue_update" },
+        { "kind": "mcp", "serverName": "hub-tools", "toolName": "hub_issue_close" },
+        { "kind": "mcp", "serverName": "hub-tools", "toolName": "hub_issue_reopen" },
+        { "kind": "write" },
+        { "kind": "memory" }
+      ],
+      "allowed_directories": []
+    }
+  }
+}

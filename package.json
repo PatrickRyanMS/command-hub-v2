@@ -1,0 +1,21 @@
+{
+  "name": "@command-hub/v2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Command Hub v2 — browser-accessible multi-project, multi-machine, multi-account agent dev environment.",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "@fluentui/svg-icons": "1.1.345",
+    "@github/copilot-sdk": "1.0.28"
+  },
+  "scripts": {
+    "start": "node services/local-preview/server.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "allowScripts": {
+    "koffi@3.2.1": true
+  }
+}

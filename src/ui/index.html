@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Command Hub v2</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-workbench">Skip to workbench</a>
+
+  <header class="ide-topbar" role="banner">
+    <div class="topbar-left">
+      <div class="brand" aria-label="Command Hub v2">
+        <svg class="icon-16 brand-icon" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+          <path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v11a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 15.5v-11ZM4.5 4a.5.5 0 0 0-.5.5V9h5.5V4h-5Zm6 0v5H16V4.5a.5.5 0 0 0-.5-.5h-5Zm5.5 6h-5.5v6h5a.5.5 0 0 0 .5-.5V10Zm-6.5 6v-6H4v5.5a.5.5 0 0 0 .5.5h5Z"/>
+        </svg>
+        <span class="brand-name">Command Hub</span>
+        <span class="tag tag-subtle">v2</span>
+      </div>
+      <span id="connection-pill" class="status-chip" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="connection-label">Connecting</span>
+      </span>
+
+      <nav id="breadcrumb-nav" class="breadcrumb-nav" aria-label="Workspace location"></nav>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btn-spend" class="btn btn-ghost btn-compact" type="button" title="Spend & Model Routing (S)">
+        <span class="muted-label">MTD</span>
+        <strong id="spend-mtd-value">$0.00</strong>
+        <span id="spend-tok-value" class="tag tag-ok">0 tok</span>
+        <kbd class="kbd">S</kbd>
+      </button>
+
+      <button id="btn-palette" class="btn btn-ghost btn-compact" type="button" title="Command Palette (Ctrl+K)">
+        <kbd class="kbd">Ctrl+K</kbd>
+      </button>
+
+      <button id="btn-add-project" class="btn btn-primary btn-compact" type="button" title="Enroll or reopen a project (P)">
+        <span>+ Project</span>
+      </button>
+
+      <button id="btn-shortcuts" class="btn btn-icon btn-compact" type="button" aria-label="Keyboard shortcuts (?)" title="Shortcuts (?)">
+        <kbd class="kbd">?</kbd>
+      </button>
+
+      <button id="btn-theme" class="btn btn-icon btn-compact" type="button" aria-label="Toggle dark or light theme" title="Toggle theme">
+        <svg class="icon-16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.25a5.75 5.75 0 0 1 0 11.5V2.25Z"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="main-workbench" class="hub-layout" data-mobile-tab="map">
+    <!-- LEFT WORKSPACE: Project Toolbar (when drilled in) + Pannable Spline Graph + Action Dock + Telemetry -->
+    <section class="graph-stage" aria-label="Portfolio spline topology and action queue">
+      <div id="project-toolbar" class="project-toolbar" hidden></div>
+
+      <div id="canvas-viewport" class="canvas-viewport" tabindex="0" aria-label="Pannable project topology graph">
+        <svg id="topology-svg" class="topology-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+
+        <!-- Lower-left Circular Quick-Project Switcher FAB (official @fluentui/svg-icons organization_horizontal_20_regular) -->
+        <div id="project-switcher-wrap" class="project-switcher-wrap" hidden>
+          <div id="project-switcher-menu" class="project-switcher-menu" hidden role="menu" aria-label="Switch project"></div>
+          <button id="btn-project-switcher" type="button" class="switcher-fab" aria-label="Switch project" title="Switch project">
+            <svg class="icon-20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path d="M2 10a3 3 0 0 0 5.96.5H9.5v3c0 .83.67 1.5 1.5 1.5h1.04a3 3 0 1 0 0-1H11a.5.5 0 0 1-.5-.5v-7c0-.28.22-.5.5-.5h1.04a3 3 0 1 0 0-1H11c-.83 0-1.5.67-1.5 1.5v3H7.96A3 3 0 0 0 2 10m3 2a2 2 0 1 1 0-4 2 2 0 0 1 0 4m10 4.5a2 2 0 1 1 0-4 2 2 0 0 1 0 4m-2-11a2 2 0 1 1 4 0 2 2 0 0 1-4 0"/>
+            </svg>
+          </button>
+        </div>
+
+        <!-- Subtle Pipeline Legend (shown only in Project View to delineate 1/5..5/5 steps) -->
+        <div id="pipeline-legend" class="pipeline-legend" hidden>
+          <span class="muted-label">Issue steps (1–5):</span>
+          <span>1 Plan</span><span>·</span><span>2 Build</span><span>·</span><span>3 Verify</span><span>·</span><span>4 Review</span><span>·</span><span>5 Ship</span>
+        </div>
+
+        <!-- Floating Pan/Zoom/Fit controls -->
+        <div class="canvas-controls" role="group" aria-label="Graph viewport controls">
+          <button id="btn-zoom-out" type="button" class="btn btn-subtle btn-xs" title="Zoom out">−</button>
+          <button id="btn-zoom-fit" type="button" class="btn btn-subtle btn-xs" title="Reset view">Fit</button>
+          <button id="btn-zoom-in" type="button" class="btn btn-subtle btn-xs" title="Zoom in">+</button>
+        </div>
+
+        <!-- Top-Layer Interactive Hover Popover (strictly above all SVG elements) -->
+        <div id="project-popover" class="project-popover" hidden role="dialog" aria-label="Project details"></div>
+      </div>
+
+      <!-- 2B Collapsible FIFO Needs-You & Cross-Project Action Dock (smoothly hydrates/dehydrates) -->
+      <section id="action-dock" class="action-dock dock-empty" aria-label="Needs-You action queue">
+        <div class="action-dock-header">
+          <div class="action-dock-title">
+            <span class="dot dot-teal" aria-hidden="true"></span>
+            <span class="pane-title">NEEDS YOU &amp; QUEUE</span>
+            <span id="dock-count" class="tag tag-teal">0</span>
+          </div>
+          <button id="btn-toggle-dock" type="button" class="btn-text">Collapse ▾</button>
+        </div>
+        <div id="dock-track" class="action-dock-track"></div>
+      </section>
+
+      <!-- Bottom Operations & Token-Weighted Model Breakdown Bar with Work | Personal switch -->
+      <footer class="telemetry-bar" role="contentinfo" aria-label="Operations and model telemetry">
+        <div class="telemetry-cell">
+          <div class="telemetry-label">OPERATIONS (24H)</div>
+          <div id="stat-turns" class="telemetry-value">0 turns</div>
+          <div id="stat-fleet" class="muted-label">0 active lanes · 1 machine online</div>
+        </div>
+
+        <div class="telemetry-cell">
+          <div class="telemetry-head-row">
+            <span class="telemetry-label">OBSERVED SPEND</span>
+            <div class="account-switch" role="tablist" aria-label="Account telemetry scope">
+              <button type="button" class="acct-tab active" data-acct-scope="work" role="tab" aria-selected="true">Work</button>
+              <button type="button" class="acct-tab" data-acct-scope="personal" role="tab" aria-selected="false">Personal</button>
+            </div>
+          </div>
+          <div id="stat-spend-main" class="telemetry-value">0 tok MTD</div>
+          <div id="stat-spend-sub" class="muted-label">Est. $0.00 MTD · $0.00 30d</div>
+        </div>
+
+        <div class="telemetry-cell telemetry-cell-wide">
+          <div class="telemetry-label">MODEL TOKEN BREAKDOWN (COLLATED PER TURN)</div>
+          <div id="model-bar" class="model-bar" aria-label="Token-weighted model share"></div>
+          <div id="model-legend" class="model-legend muted-label">No observed turns yet</div>
+        </div>
+      </footer>
+    </section>
+
+    <!-- RIGHT DOCKED 100% PURE COORDINATOR CHAT (Strictly bound to active Hub or Project view!) -->
+    <aside class="chat-pane" aria-label="Coordinator Chat">
+      <div class="chat-header">
+        <div id="coord-identity" class="coord-identity">
+          <span class="coord-title">Hub Coordinator</span>
+          <span class="muted-label">All projects</span>
+        </div>
+        <span id="coord-model-badge" class="tag tag-brand">gemini-4-neon</span>
+      </div>
+
+      <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+      <form id="chat-form" class="chat-form">
+        <div class="quick-chips" aria-label="Quick coordinator prompts">
+          <button type="button" class="chip-btn" data-quick-prompt="Give me a concise status across active lanes.">Status</button>
+          <button type="button" class="chip-btn" data-quick-prompt="What should we sequence next? Wait for my go-ahead before dispatching.">Propose next</button>
+          <button type="button" class="chip-btn" data-quick-prompt="Summarize open blockers or review findings.">Blockers</button>
+        </div>
+        <label class="sr-only" for="chat-input">Message coordinator</label>
+        <textarea id="chat-input" class="chat-textarea" rows="2" placeholder="Direct coordinator... (Shift+Enter for new line; workers keep running untouched)" required></textarea>
+        <div class="chat-form-footer">
+          <span id="chat-nonblocking-hint" class="muted-label">Workers run independently</span>
+          <button id="chat-send-btn" class="btn btn-primary btn-compact" type="submit">Send</button>
+        </div>
+      </form>
+    </aside>
+  </main>
+
+  <!-- Mobile Portrait Bottom Tab Bar (48px touch targets) -->
+  <nav class="mobile-bottom-nav" aria-label="Mobile navigation">
+    <button type="button" class="mobile-nav-btn active" data-mobile-tab="map">Map</button>
+    <button type="button" class="mobile-nav-btn" data-mobile-tab="queue">
+      Queue <span id="mobile-queue-badge" class="tag tag-teal">0</span>
+    </button>
+    <button type="button" class="mobile-nav-btn" data-mobile-tab="chat">Chat</button>
+  </nav>
+
+  <!-- Enroll / Re-open Project Modal -->
+  <dialog id="modal-project" class="modal" aria-labelledby="project-modal-title">
+    <form id="form-project" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3 id="project-modal-title">Enroll or Re-open Project</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div id="archived-projects-box" class="archived-box" hidden></div>
+      <div class="form-grid">
+        <label class="field">
+          <span>Project name</span>
+          <input id="input-proj-name" class="ide-input" type="text" placeholder="e.g. babylon-2d-editor" required>
+        </label>
+        <div class="form-row-2">
+          <label class="field">
+            <span>Short label (below ring)</span>
+            <input id="input-proj-short" class="ide-input" type="text" placeholder="e.g. babylon-2d">
+          </label>
+          <label class="field">
+            <span>Account category</span>
+            <select id="input-proj-cat" class="ide-select">
+              <option value="work">Work (Microsoft)</option>
+              <option value="personal">Personal (excluded from weekly)</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>GitHub repo (owner/name)</span>
+          <input id="input-proj-repo" class="ide-input" type="text" placeholder="PatrickRyanMS/hub-world" required>
+        </label>
+        <label class="field">
+          <span>Local checkout path</span>
+          <input id="input-proj-path" class="ide-input" type="text" placeholder="C:\Users\patricr\sourceControl\github\hub-world" required>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost btn-compact" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary btn-compact">Save Project</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Read-Only Evidence Inspector Modal (Diff + Recent Worker Activity) -->
+  <dialog id="modal-diff" class="modal modal-wide" aria-labelledby="diff-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="diff-modal-title">Worker Evidence &amp; Diff</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div id="diff-meta" class="muted-label mono"></div>
+      <div class="telemetry-label">RECENT WORKER ACTIVITY</div>
+      <div id="diff-activity" class="code-block" style="max-height:140px"></div>
+      <div class="telemetry-label">WORKTREE DIFF</div>
+      <pre id="diff-content" class="code-block"></pre>
+      <div class="modal-footer">
+        <button id="btn-diff-stop" type="button" class="btn btn-subtle btn-compact">Stop Worker</button>
+        <button id="btn-diff-discard" type="button" class="btn btn-danger btn-compact">Discard Lane</button>
+        <button type="button" class="btn btn-primary btn-compact" data-close-modal>Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Review & Ship Approval Modal (Diff + Pass/Fail Human Test Checklist + Replace with Agent Test) -->
+  <dialog id="modal-ship" class="modal modal-wide" aria-labelledby="ship-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="ship-modal-title">Review &amp; Ship</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div id="ship-review-summary" class="muted-label"></div>
+      <div id="ship-checklist-wrap" hidden>
+        <div class="telemetry-label" style="margin-bottom:6px">HUMAN ACCEPTANCE CHECKLIST (ALL MUST PASS TO MERGE)</div>
+        <div id="ship-checklist" class="checklist-list"></div>
+      </div>
+      <div class="telemetry-label">WORKTREE DIFF</div>
+      <pre id="ship-diff-content" class="code-block" style="max-height:36vh"></pre>
+      <label class="field">
+        <span>Notes (sent to worker if returning to Build)</span>
+        <input id="ship-note" class="ide-input" type="text" placeholder="Optional note or failure details...">
+      </label>
+      <div class="modal-footer">
+        <button id="btn-ship-auto-test" type="button" class="btn btn-subtle btn-compact" hidden>Replace with Agent Test</button>
+        <button id="btn-ship-rework" type="button" class="btn btn-danger btn-compact">Return to Build</button>
+        <button id="btn-ship-approve" type="button" class="btn btn-primary btn-compact">Approve &amp; Merge</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Spend & Model Routing Modal -->
+  <dialog id="modal-spend" class="modal modal-wide" aria-labelledby="spend-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="spend-modal-title">Spend, Per-Project Totals &amp; Model Routing</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div id="spend-modal-body"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary btn-compact" data-close-modal>Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Command Palette (Ctrl+K) -->
+  <dialog id="modal-palette" class="modal" aria-labelledby="palette-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="palette-title">Command Palette</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <input id="palette-search" class="ide-input" type="search" placeholder="Jump to Hub, project, spend, or action...">
+      <ul id="palette-list" class="palette-list" role="listbox"></ul>
+    </div>
+  </dialog>
+
+  <!-- Shortcuts Cheat Sheet (?) -->
+  <dialog id="modal-shortcuts" class="modal" aria-labelledby="shortcuts-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="shortcuts-title">Keyboard Shortcuts</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <dl class="shortcuts-grid">
+        <dt><kbd class="kbd">P</kbd></dt><dd>Enroll or re-open a project</dd>
+        <dt><kbd class="kbd">S</kbd></dt><dd>Open Spend, Per-Project Totals &amp; Routing</dd>
+        <dt><kbd class="kbd">C</kbd></dt><dd>Focus Coordinator Chat</dd>
+        <dt><kbd class="kbd">F</kbd></dt><dd>Fit spline graph to viewport</dd>
+        <dt><kbd class="kbd">Ctrl+K</kbd></dt><dd>Open Command Palette</dd>
+        <dt><kbd class="kbd">?</kbd></dt><dd>Open Shortcuts Cheat Sheet</dd>
+      </dl>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary btn-compact" data-close-modal>Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="/app.mjs"></script>
+</body>
+</html>
