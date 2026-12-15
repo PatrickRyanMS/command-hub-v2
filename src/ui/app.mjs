@@ -1037,7 +1037,7 @@ function renderActionDock() {
             ? `<button type="button" class="btn btn-primary btn-xs" data-dock-action="restart" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId)}">Checkpoint &amp; Restart</button>`
             : item.kind === "escalation"
               ? `<button type="button" class="btn btn-primary btn-xs" data-dock-action="inspect-lane" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId || "")}">Inspect Findings</button>
-                 <button type="button" class="btn btn-subtle btn-xs" data-dock-action="ask-coord-escalation" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId || "")}" data-lane-label="${escapeHtml(laneLabel)}">Ask Coordinator</button>
+                 <button type="button" class="btn btn-subtle btn-xs" data-dock-action="ask-coord-escalation" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId || "")}" data-project-id="${escapeHtml(item.projectId || "")}" data-lane-label="${escapeHtml(laneLabel)}">Ask Coordinator</button>
                  <button type="button" class="btn btn-ghost btn-xs" data-dock-action="deny" data-approval-id="${escapeHtml(item.id)}">Dismiss</button>`
               : `<button type="button" class="btn btn-primary btn-xs" data-dock-action="approve" data-approval-id="${escapeHtml(item.id)}">Approve</button>
                  ${urlHost ? `<button type="button" class="btn btn-subtle btn-xs" data-dock-action="approve-host" data-approval-id="${escapeHtml(item.id)}" data-url-host="${escapeHtml(urlHost)}" title="Approve all requests to ${escapeHtml(urlHost)}">Approve ${escapeHtml(urlHost)}</button>` : ""}
@@ -1721,10 +1721,14 @@ $("dock-track").addEventListener("click", async (e) => {
   }
   if (action === "ask-coord-escalation") {
     const label = btn.dataset.laneLabel || laneId;
+    const targetProjectId = btn.dataset.projectId || null;
     await api(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
       method: "POST",
       body: { status: "answered", decisionNote: "Escalated to Coordinator for diagnosis" },
     }).catch(() => {});
+    if (targetProjectId && state.activeProjectId !== targetProjectId) {
+      await refreshBootstrap(targetProjectId);
+    }
     $("chat-input").value = `Lane ${laneId} (${label}) hit the automatic review/escalation cap. Inspect its recent review findings and diff, explain what's blocking it, and recommend whether to escalate to a stronger model, fix, or ship.`;
     $("chat-form").requestSubmit();
     return;
