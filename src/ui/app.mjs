@@ -24,10 +24,39 @@ const state = {
   needsFit: true,
 };
 
-const PIPELINE_STEPS = ["plan", "build", "verify", "review", "ship"];
-const STEP_LABELS = ["Plan", "Build", "Verify", "Review", "Ship"];
+const WORK_PIPELINES = {
+  code: {
+    steps: ["plan", "build", "verify", "review", "ship"],
+    labels: ["Plan", "Build", "Verify", "Review", "Ship"],
+    activeColor: "#479EF5",
+  },
+  research: {
+    steps: ["scan", "read", "report"],
+    labels: ["Scan", "Read", "Report"],
+    activeColor: "#A78BFA",
+  },
+  triage: {
+    steps: ["inspect", "classify", "sync"],
+    labels: ["Inspect", "Classify", "Sync"],
+    activeColor: "#F2B84B",
+  },
+};
 
-function normalizeStageIndex(stage) {
+function getLanePipeline(lane) {
+  if (lane?.activeRole === "research") return WORK_PIPELINES.research;
+  if (lane?.activeRole === "triage") return WORK_PIPELINES.triage;
+  return WORK_PIPELINES.code;
+}
+
+function normalizeStageIndex(stage, lane = null) {
+  if (lane?.activeRole === "research") {
+    const rMap = { scan: 0, plan: 0, read: 1, build: 1, report: 2, done: 2 };
+    return rMap[stage] ?? 0;
+  }
+  if (lane?.activeRole === "triage") {
+    const tMap = { inspect: 0, plan: 0, classify: 1, build: 1, sync: 2, done: 2 };
+    return tMap[stage] ?? 0;
+  }
   const map = {
     plan: 0, triage: 0,
     build: 1, coding: 1,
@@ -142,6 +171,8 @@ function renderBreadcrumbAndToolbar() {
 
   const pLanes = state.lanes.filter((l) => l.projectId === project.id);
   const working = pLanes.filter((l) => l.status === "running").length;
+  const activeOrPaused = pLanes.filter((l) => l.status === "running" || l.status === "paused").length;
+  const resumable = pLanes.filter((l) => l.worktreePath && !l.contextStopped && (l.status === "stopped" || l.status === "idle")).length;
   const blocked = pLanes.filter((l) => l.stage === "blocked" || l.contextStopped).length;
   const needsYou = state.approvals.filter((a) => a.status === "pending" && a.projectId === project.id).length;
   const preview = state.previews?.[project.id];
@@ -161,6 +192,9 @@ function renderBreadcrumbAndToolbar() {
            <button type="button" class="btn btn-danger btn-xs" data-proj-ctrl="stop-preview" data-project-id="${escapeHtml(project.id)}">Stop Server</button>`
         : `<button type="button" class="btn btn-subtle btn-xs" data-proj-ctrl="start-preview" data-project-id="${escapeHtml(project.id)}">Start Local Server</button>`
       }
+      ${activeOrPaused > 0 ? `<button type="button" class="btn btn-danger btn-xs" data-proj-ctrl="stop-all-lanes" data-project-id="${escapeHtml(project.id)}" title="Emergency stop all running/paused agents (worktrees preserved)">Stop All (${activeOrPaused})</button>` : ""}
+      ${resumable > 0 ? `<button type="button" class="btn btn-primary btn-xs" data-proj-ctrl="resume-all-lanes" data-project-id="${escapeHtml(project.id)}" title="Resume all stopped/idle agents without invoking the Coordinator">Resume All (${resumable})</button>` : ""}
+      <button type="button" class="btn btn-primary btn-xs" data-proj-ctrl="file-issue" data-project-id="${escapeHtml(project.id)}" title="File a bug, feature, or epic (I)">+ File Issue</button>
       <button type="button" class="btn ${project.autoMerge ? "btn-primary" : "btn-subtle"} btn-xs" data-proj-ctrl="toggle-auto-merge" data-project-id="${escapeHtml(project.id)}" title="Auto-merge reviewed non-empty diffs that do not require human testing">Ship: ${project.autoMerge ? "Auto" : "Manual"}</button>
       <button type="button" class="btn btn-subtle btn-xs" data-proj-ctrl="sync-issues" data-project-id="${escapeHtml(project.id)}">Sync Issues</button>
       <button type="button" class="btn btn-subtle btn-xs" data-proj-ctrl="restart-coord" data-project-id="${escapeHtml(project.id)}">Restart Coord</button>
@@ -179,11 +213,21 @@ function renderBreadcrumbAndToolbar() {
   ].join("");
 }
 
-function renderSegmentedIssueRing(cx, cy, stage, stepIdx, blocked, needsYou = false) {
-  // 5-segment delivery step ring (Plan -> Build -> Verify -> Review -> Ship)
-  // Rounded caps + 14-deg gap (~3.1px clear negative space between facing caps) + #5A5A5A unstarted segments.
+function hexPoints(cx, cy, r) {
+  // Pointy-top hexagon (standing on its point: vertices at -90, -30, 30, 90, 150, 210 deg)
+  const pts = [];
+  for (let i = 0; i < 6; i += 1) {
+    const a = ((-90 + i * 60) * Math.PI) / 180;
+    pts.push(`${(cx + r * Math.cos(a)).toFixed(1)},${(cy + r * Math.sin(a)).toFixed(1)}`);
+  }
+  return pts.join(" ");
+}
+
+function renderSegmentedIssueRing(cx, cy, stage, stepIdx, blocked, needsYou = false, pipeline = WORK_PIPELINES.code) {
+  // Work-type-aware segmented step ring (5 segments for Code, 3 segments for Researcher)
+  // Rounded caps + 14-deg gap + #5A5A5A unstarted segments.
   const r = 31;
-  const total = PIPELINE_STEPS.length;
+  const total = pipeline.steps.length;
   const gapDeg = 14;
   const segDeg = 360 / total - gapDeg;
   const arcs = [];
@@ -203,15 +247,17 @@ function renderSegmentedIssueRing(cx, cy, stage, stepIdx, blocked, needsYou = fa
         : i < stepIdx
           ? "#54B054"
           : isCurrent
-            ? "#479EF5"
+            ? (pipeline.activeColor || "#479EF5")
             : "#5A5A5A";
-    arcs.push(`<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4.5" stroke-linecap="round"/>`);
+    arcs.push(`<path vector-effect="non-scaling-stroke" d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4.5" stroke-linecap="round"/>`);
   }
   const label = blocked ? "BLK" : `${Math.min(total, Math.max(1, stepIdx + 1))}/${total}`;
   return `
-    <circle cx="${cx}" cy="${cy}" r="25" fill="#1A1A1A"/>
-    ${arcs.join("")}
-    <text x="${cx}" y="${cy + 4}" text-anchor="middle" fill="${blocked ? "#FF9F99" : needsYou ? "#70ECE0" : "#F3F3F3"}" font-size="11.5" font-weight="700">${label}</text>
+    <g class="lane-ring-geometry">
+      <circle cx="${cx}" cy="${cy}" r="25" fill="#1A1A1A"/>
+      ${arcs.join("")}
+    </g>
+    <text class="lane-ring-label" x="${cx}" y="${cy + 4}" text-anchor="middle" fill="${blocked ? "#FF9F99" : needsYou ? "#70ECE0" : "#F3F3F3"}" font-size="11.5" font-weight="700">${label}</text>
   `;
 }
 
@@ -250,13 +296,72 @@ function fmtRelativeAge(iso) {
   return { text: `Stale ${Math.floor(min / 60)}h`, stale: true };
 }
 
+function hydrateLaneRow(laneEl, splineEl, shouldFlow, delayMs = 0) {
+  if (!laneEl || laneEl.dataset.hydrating === "1") return;
+  laneEl.dataset.hydrating = "1";
+  laneEl.classList.add("hydrating-init");
+
+  const innerSpline = laneEl.querySelector(".lane-agent-spline");
+  if (splineEl && typeof splineEl.getTotalLength === "function") {
+    const len = splineEl.getTotalLength();
+    splineEl.classList.remove("spline-flowing", "spline-hydrating");
+    splineEl.style.strokeDasharray = `${len.toFixed(1)}`;
+    splineEl.style.strokeDashoffset = `${len.toFixed(1)}`;
+  }
+  if (innerSpline && typeof innerSpline.getTotalLength === "function") {
+    const len = innerSpline.getTotalLength();
+    innerSpline.classList.remove("spline-flowing");
+    innerSpline.style.strokeDasharray = `${len.toFixed(1)}`;
+    innerSpline.style.strokeDashoffset = `${len.toFixed(1)}`;
+  }
+
+  // Force initial pre-hydration layout before launching the 6-beat left-to-right reveal
+  laneEl.getBoundingClientRect();
+  const launchReveal = () => {
+    if (laneEl.dataset.dehydrating === "1") return;
+    requestAnimationFrame(() => {
+      if (splineEl) {
+        splineEl.classList.add("spline-hydrating");
+        splineEl.style.strokeDashoffset = "0";
+      }
+      laneEl.classList.remove("hydrating-init");
+      if (innerSpline) {
+        innerSpline.style.strokeDashoffset = "0";
+      }
+    });
+  };
+  if (delayMs > 0) {
+    setTimeout(launchReveal, delayMs);
+  } else {
+    launchReveal();
+  }
+
+  setTimeout(() => {
+    delete laneEl.dataset.hydrating;
+    if (laneEl.dataset.dehydrating === "1") return;
+    if (splineEl) {
+      splineEl.classList.remove("spline-hydrating");
+      splineEl.style.strokeDasharray = "";
+      splineEl.style.strokeDashoffset = "";
+      if (shouldFlow) splineEl.classList.add("spline-flowing");
+    }
+    if (innerSpline) {
+      innerSpline.style.strokeDasharray = "";
+      innerSpline.style.strokeDashoffset = "";
+      if (shouldFlow) innerSpline.classList.add("spline-flowing");
+    }
+    // Sync latest live agent state (%, status, card pulse) right after hydration finishes
+    renderTopology();
+  }, 940 + delayMs);
+}
+
 function dehydrateLaneRow(laneEl, splineEl) {
   if (!laneEl || laneEl.dataset.dehydrating === "1") return;
   laneEl.dataset.dehydrating = "1";
   const laneId = laneEl.dataset.laneKey;
   splineCurrentY.delete(laneId);
 
-  // Beat 2: prepare inner Issue -> Agent spline for right-to-left retraction
+  // Beat 3: prepare inner Ring -> Agent spline for right-to-left retraction
   const innerSpline = laneEl.querySelector(".lane-agent-spline");
   if (innerSpline && typeof innerSpline.getTotalLength === "function") {
     const len = innerSpline.getTotalLength();
@@ -268,13 +373,13 @@ function dehydrateLaneRow(laneEl, splineEl) {
     innerSpline.style.opacity = "0";
   }
 
-  // Beat 1 & 3: trigger CSS right-to-left card collapse -> ring scale(0) & text fade
+  // Beats 1, 2, 4, 5: trigger CSS card text fade -> card scaleX(0) -> ring text fade -> ring scale(0.01)
   laneEl.classList.add("dehydrating");
 
-  // Beat 4: retract Coordinator -> Issue Bezier spline smoothly back into the Coordinator
+  // Beat 6: retract Coordinator -> Ring Bezier spline smoothly back into the Coordinator
   if (splineEl && typeof splineEl.getTotalLength === "function") {
     const len = splineEl.getTotalLength();
-    splineEl.classList.remove("spline-flowing");
+    splineEl.classList.remove("spline-flowing", "spline-hydrating");
     splineEl.classList.add("spline-retracting");
     splineEl.style.strokeDasharray = `${len.toFixed(1)}`;
     splineEl.style.strokeDashoffset = "0";
@@ -286,7 +391,7 @@ function dehydrateLaneRow(laneEl, splineEl) {
   setTimeout(() => {
     laneEl.remove();
     splineEl?.remove();
-  }, 690);
+  }, 960);
 }
 
 function renderProjectTopology(project) {
@@ -308,7 +413,8 @@ function renderProjectTopology(project) {
   const laneRows = pLanes.map((lane, i) => ({
     lane,
     y: coordY + (i - (pLanes.length - 1) / 2) * rowGap,
-    stepIdx: normalizeStageIndex(lane.stage),
+    pipeline: getLanePipeline(lane),
+    stepIdx: normalizeStageIndex(lane.stage, lane),
   }));
 
   // Initialize persistent SVG layers once per project view (preserves DOM nodes for 60fps CSS transitions!)
@@ -327,19 +433,60 @@ function renderProjectTopology(project) {
   const lanesLayer = document.getElementById("layer-lanes");
   const emptyHint = document.getElementById("layer-empty-hint");
 
-  // Update anchored Coordinator ring in place
-  coordLayer.innerHTML = `
-    <circle cx="${coordX}" cy="${coordY}" r="42" fill="#1E1E1E" stroke="${pState.color}" stroke-width="2.5"/>
-    ${pct > 0 ? `<circle cx="${coordX}" cy="${coordY}" r="${rArc}" fill="none" stroke="${contextColor(pct)}" stroke-width="4" stroke-dasharray="${arcLen.toFixed(1)} ${circ.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${coordX} ${coordY})"/>` : ""}
+  // Show pulsing sonar rings ONLY when the Coordinator itself is actively thinking/synthesizing
+  // (hide while a synchronous delegated Researcher or Triage Agent currently holds the baton).
+  const hasRunningDelegatedChild = pLanes.some(
+    (l) => (l.activeRole === "research" || l.activeRole === "triage") && l.status === "running",
+  );
+  const coordActivelyWorking = state.chatPending && !hasRunningDelegatedChild;
+  const coordPulseColor = "#479EF5";
+  let pulseLayer = coordLayer.querySelector(".coord-pulse-layer");
+  let coreLayer = coordLayer.querySelector(".coord-core-layer");
+  if (!pulseLayer || !coreLayer) {
+    coordLayer.innerHTML = `<g class="coord-pulse-layer"></g><g class="coord-core-layer"></g>`;
+    pulseLayer = coordLayer.querySelector(".coord-pulse-layer");
+    coreLayer = coordLayer.querySelector(".coord-core-layer");
+  }
+  const wantPulseKey = coordActivelyWorking ? coordPulseColor : "";
+  if (pulseLayer.dataset.pulseKey !== wantPulseKey) {
+    pulseLayer.dataset.pulseKey = wantPulseKey;
+    pulseLayer.innerHTML = coordActivelyWorking
+      ? `<polygon class="coord-pulse-ring" points="${hexPoints(coordX, coordY, 46)}" stroke="${coordPulseColor}" stroke-linejoin="round"/>
+         <polygon class="coord-pulse-ring coord-pulse-ring-2" points="${hexPoints(coordX, coordY, 46)}" stroke="${coordPulseColor}" stroke-linejoin="round"/>`
+      : "";
+  }
+  coreLayer.innerHTML = `
+    <polygon points="${hexPoints(coordX, coordY, 46)}" fill="#1E1E1E" stroke="${coordActivelyWorking ? coordPulseColor : pState.color}" stroke-width="2.5" stroke-linejoin="round"/>
+    ${pct > 0 ? `<circle cx="${coordX}" cy="${coordY}" r="30" fill="none" stroke="${contextColor(pct)}" stroke-width="3.5" stroke-dasharray="${((pct / 100) * 2 * Math.PI * 30).toFixed(1)} ${(2 * Math.PI * 30).toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${coordX} ${coordY})"/>` : ""}
     ${renderProjectIcon(project, coordX, coordY)}
-    ${renderOrbitBadge(coordX, coordY, 42, pState.kind)}
-    <text x="${coordX}" y="${coordY + 62}" text-anchor="middle" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(project.shortName || project.name)}</text>
-    <text x="${coordX}" y="${coordY + 78}" text-anchor="middle" fill="#949494" font-size="11">Coordinator</text>
+    ${renderOrbitBadge(coordX, coordY, 44, pState.kind)}
+    <text x="${coordX}" y="${coordY + 64}" text-anchor="middle" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(project.shortName || project.name)}</text>
+    <text x="${coordX}" y="${coordY + 80}" text-anchor="middle" fill="${coordActivelyWorking ? "#77B7F7" : "#949494"}" font-size="11">${coordActivelyWorking ? "Working…" : hasRunningDelegatedChild && state.chatPending ? "Waiting on agent…" : "Project Coordinator"}</text>
   `;
 
-  emptyHint.textContent = laneRows.length
-    ? ""
-    : `No active issue lanes — direct the ${project.name} Coordinator on the right to plan and dispatch work.`;
+  const emptyHintEl = $("canvas-empty-hint");
+  if (emptyHintEl) {
+    clearTimeout(renderProjectTopology._emptyTimer);
+    if (laneRows.length > 0) {
+      emptyHintEl.classList.remove("visible");
+    } else {
+      const msg = `No active issue lanes — direct the ${project.name} Coordinator on the right to plan and dispatch work.`;
+      const hasDehydrating = Boolean(lanesLayer.querySelector('[data-dehydrating="1"]'));
+      if (hasDehydrating) {
+        emptyHintEl.classList.remove("visible");
+        renderProjectTopology._emptyTimer = setTimeout(() => {
+          if (state.activeProjectId === project.id && state.lanes.filter((l) => l.projectId === project.id).length === 0) {
+            emptyHintEl.textContent = msg;
+            emptyHintEl.classList.add("visible");
+          }
+        }, 980);
+      } else {
+        emptyHintEl.textContent = msg;
+        emptyHintEl.classList.add("visible");
+      }
+    }
+  }
+  if (emptyHint) emptyHint.textContent = "";
 
   const activeIds = new Set(laneRows.map((r) => r.lane.id));
 
@@ -359,9 +506,12 @@ function renderProjectTopology(project) {
   // Keyed reconciliation: reuse existing <g data-lane-key> nodes and animate BOTH rows and splines in lockstep!
   for (const row of laneRows) {
     const l = row.lane;
+    const isResearch = l.activeRole === "research";
+    const isTriage = l.activeRole === "triage";
+    const isLogOnly = isResearch || isTriage;
     const pendingApr = state.approvals.find((a) => a.status === "pending" && a.laneId === l.id);
     const blocked = l.stage === "blocked" || l.contextStopped;
-    const color = pendingApr ? "#2EC4B6" : blocked ? "#F47067" : l.stage === "review" ? "#479EF5" : "#54B054";
+    const color = pendingApr ? "#2EC4B6" : blocked ? "#F47067" : isTriage ? "#F2B84B" : isResearch ? "#A78BFA" : l.stage === "review" ? "#479EF5" : "#54B054";
 
     // Update or create curved Coordinator -> Issue spline and interpolate smoothly in lockstep with row.y
     let pathEl = splinesLayer.querySelector(`path[data-spline-key="${CSS.escape(l.id)}"]`);
@@ -374,7 +524,9 @@ function renderProjectTopology(project) {
     }
     const isRunning = l.status === "running";
     pathEl.setAttribute("stroke", color);
-    pathEl.classList.toggle("spline-flowing", isRunning && !pendingApr);
+    if (!pathEl.classList.contains("spline-hydrating")) {
+      pathEl.classList.toggle("spline-flowing", isRunning && !pendingApr);
+    }
     if (pendingApr) pathEl.setAttribute("stroke-dasharray", "7 5");
     else if (!isRunning) pathEl.removeAttribute("stroke-dasharray");
     animateSplinePath(pathEl, l.id, coordX, coordY, issueX, row.y);
@@ -384,13 +536,12 @@ function renderProjectTopology(project) {
     const isNew = !g;
     if (isNew) {
       g = document.createElementNS(SVG_NS, "g");
-      g.setAttribute("class", "svg-node lane-row-group entering");
+      g.setAttribute("class", "svg-node lane-row-group");
       g.dataset.laneKey = l.id;
       g.dataset.laneInspect = l.id;
       g.style.cursor = "pointer";
       g.style.transform = `translateY(${row.y}px)`;
       lanesLayer.appendChild(g);
-      requestAnimationFrame(() => g.classList.remove("entering"));
     } else {
       g.style.transform = `translateY(${row.y}px)`;
     }
@@ -403,46 +554,114 @@ function renderProjectTopology(project) {
     const lr = 14;
     const lCirc = 2 * Math.PI * lr;
     const lArc = (lPct / 100) * lCirc;
-    const roleLabel = l.activeRole === "review" ? "Review Agent" : l.activeRole === "audit" ? "Audit Agent" : "Code Agent";
+    const roleLabel = isTriage
+      ? "Triage Agent"
+      : isResearch
+        ? "Researcher"
+        : l.activeRole === "routine"
+          ? "Docs / Routine"
+          : l.activeRole === "review"
+            ? "Review Agent"
+            : l.activeRole === "audit"
+              ? "Audit Agent"
+              : "Code Agent";
     const dashAttr = pendingApr ? 'stroke-dasharray="7 5"' : "";
     const flowClass = isRunning && !pendingApr ? 'class="spline-flowing"' : "";
     const age = fmtRelativeAge(l.lastActivityAt);
-    const hasCompleted = (l.events || []).some((ev) => ev.kind === "turn.completed");
+    const events = l.events || [];
+    const lastEvt = events.length ? events[events.length - 1] : null;
+    const isFailed = !isRunning && lastEvt && (lastEvt.kind === "turn.failed" || lastEvt.kind === "lane.interrupted");
+    const isNoChanges = !isRunning && lastEvt && lastEvt.kind === "lane.no_changes";
+    const hasCompleted = events.some((ev) => ev.kind === "turn.completed" || ev.kind === "research.completed" || ev.kind === "triage.completed");
+    const liveActivity = state.laneActivity?.[l.id];
+    const failSnippet = isFailed ? String(lastEvt.summary || "Turn failed").replace(/\s+/g, " ").slice(0, 38) : "";
     const statusLine = isRunning
-      ? `Running · ${age.text.replace(" ago", "")}`
+      ? `${isTriage ? "Triaging" : isResearch ? "Researching" : "Running"} · ${age.text.replace(" ago", "")}${liveActivity ? ` — ${liveActivity}` : ""}`
       : pendingApr
         ? "Waiting for your approval"
         : blocked
           ? "Blocked · needs attention"
-          : age.stale
-            ? `${age.text} · ${l.branch || "worktree"}`
-            : hasCompleted
-              ? `✓ Done ${age.text} · ${l.branch || "worktree"}`
-              : `Idle · ${l.branch || "worktree"}`;
-    const statusColor = isRunning ? "#8CE08C" : pendingApr ? "#70ECE0" : blocked ? "#FF9F99" : age.stale ? "#FCE181" : hasCompleted ? "#8CE08C" : "#949494";
+          : isFailed
+            ? `⚠ ${lastEvt.kind === "lane.interrupted" ? "Interrupted (restart)" : failSnippet}`
+            : isNoChanges
+              ? "⚠ No file changes · click Diff"
+              : age.stale
+                ? `${age.text} · ${l.branch || "worktree"}`
+                : hasCompleted
+                  ? `✓ Done ${age.text} · ${l.branch || "worktree"}`
+                  : `Idle · ${l.branch || "worktree"}`;
+    const statusColor = isRunning ? (isTriage ? "#FCE181" : isResearch ? "#C4B5FD" : "#8CE08C") : pendingApr ? "#70ECE0" : blocked || isFailed ? "#FF9F99" : isNoChanges || age.stale ? "#FCE181" : hasCompleted ? "#8CE08C" : "#949494";
 
-    g.innerHTML = `
-      <path class="lane-agent-spline ${isRunning && !pendingApr ? "spline-flowing" : ""}" d="M ${issueX + 32} 0 L ${agentX} 0" fill="none" stroke="${color}" stroke-width="2.4" ${dashAttr}/>
-      <g class="lane-issue-ring-wrap" data-issue-ring="${escapeHtml(l.id)}">
-        ${renderSegmentedIssueRing(issueX, 0, l.stage, row.stepIdx, blocked, Boolean(pendingApr))}
-      </g>
-      <text class="lane-issue-text" x="${issueX}" y="48" text-anchor="middle" fill="#F3F3F3" font-size="11.5" font-weight="700">${l.issueNumber ? `#${l.issueNumber} ` : ""}${escapeHtml(shortTitle)}</text>
-      <text class="lane-issue-text" x="${issueX}" y="63" text-anchor="middle" fill="#949494" font-size="10.5">${escapeHtml(STEP_LABELS[row.stepIdx])}</text>
-      <g class="lane-agent-card">
-        <rect x="${agentX}" y="-28" width="410" height="56" rx="8" fill="#1E1E1E" stroke="${pendingApr ? "#2EC4B6" : blocked ? "#F47067" : isRunning ? "#54B054" : age.stale ? "#F2B84B" : "#2D2D2D"}" stroke-width="${isRunning ? 1.8 : 1.4}"/>
-        ${lPct > 0 ? `<circle cx="${agentX + 28}" cy="0" r="${lr}" fill="none" stroke="${contextColor(lPct)}" stroke-width="3" stroke-dasharray="${lArc.toFixed(1)} ${lCirc.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${agentX + 28} 0)"/>` : ""}
-        <text x="${agentX + 28}" y="3.5" text-anchor="middle" fill="#F3F3F3" font-size="9" font-weight="700">${lPct.toFixed(0)}%</text>
-        ${isRunning ? `<circle class="worker-pulse" cx="${agentX + 58}" cy="-9" r="3.5" fill="#54B054"/>` : ""}
-        <text x="${agentX + (isRunning ? 67 : 54)}" y="-5" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(roleLabel)} · ${escapeHtml(l.activeModel)}</text>
-        <text x="${agentX + 54}" y="13" fill="${statusColor}" font-size="11">${escapeHtml(statusLine)}</text>
-        ${pendingApr && pendingApr.kind !== "handoff"
-          ? `<g data-quick-approve="${escapeHtml(pendingApr.id)}"><rect x="${agentX + 328}" y="-13" width="70" height="26" rx="4" fill="#0D2F30" stroke="#2EC4B6"/><text x="${agentX + 363}" y="4" text-anchor="middle" fill="#70ECE0" font-size="11" font-weight="600">Approve</text></g>`
-          : blocked || pendingApr?.kind === "handoff"
-            ? `<g data-quick-restart="${escapeHtml(l.id)}"><rect x="${agentX + 328}" y="-13" width="70" height="26" rx="4" fill="#3A1416" stroke="#F47067"/><text x="${agentX + 363}" y="4" text-anchor="middle" fill="#FF9F99" font-size="11" font-weight="600">Restart</text></g>`
-            : `<rect x="${agentX + 340}" y="-12" width="56" height="24" rx="4" fill="#242424" stroke="#3A3A3A"/><text x="${agentX + 368}" y="4" text-anchor="middle" fill="#C4C4C4" font-size="11" font-weight="600">Diff</text>`
-        }
-      </g>
-    `;
+    // Keep inner .lane-agent-spline AND .lane-card-pulse-layer persistent so CSS animations NEVER reset on %/timer refreshes!
+    let innerSpline = g.querySelector(".lane-agent-spline");
+    let cardPulseLayer = g.querySelector(".lane-card-pulse-layer");
+    let contentGroup = g.querySelector(".lane-row-content");
+    if (!innerSpline || !cardPulseLayer || !contentGroup) {
+      g.innerHTML = "";
+      innerSpline = document.createElementNS(SVG_NS, "path");
+      innerSpline.setAttribute("class", "lane-agent-spline");
+      innerSpline.setAttribute("fill", "none");
+      innerSpline.setAttribute("stroke-width", "2.4");
+      cardPulseLayer = document.createElementNS(SVG_NS, "g");
+      cardPulseLayer.setAttribute("class", "lane-card-pulse-layer");
+      contentGroup = document.createElementNS(SVG_NS, "g");
+      contentGroup.setAttribute("class", "lane-row-content");
+      g.appendChild(innerSpline);
+      g.appendChild(cardPulseLayer);
+      g.appendChild(contentGroup);
+    }
+    const isHydrating = g.dataset.hydrating === "1";
+    innerSpline.setAttribute("d", `M ${issueX + 32} 0 L ${agentX} 0`);
+    innerSpline.setAttribute("stroke", color);
+    if (!isHydrating) {
+      if (pendingApr) {
+        innerSpline.setAttribute("stroke-dasharray", "7 5");
+      } else {
+        innerSpline.removeAttribute("stroke-dasharray");
+      }
+      innerSpline.classList.toggle("spline-flowing", isRunning && !pendingApr);
+    }
+
+    // Hold card pulse until hydration finishes so pulse ripples never appear before the card reveals
+    const cardPulseKey = !isNew && !isHydrating && isRunning && !pendingApr ? `${agentX}:${color}` : "";
+    if (cardPulseLayer.dataset.pulseKey !== cardPulseKey) {
+      cardPulseLayer.dataset.pulseKey = cardPulseKey;
+      cardPulseLayer.innerHTML = cardPulseKey
+        ? `<rect class="agent-card-pulse" x="${agentX}" y="-28" width="410" height="56" rx="8" stroke="${color}"/>
+           <rect class="agent-card-pulse agent-card-pulse-2" x="${agentX}" y="-28" width="410" height="56" rx="8" stroke="${color}"/>`
+        : "";
+    }
+
+    // Do NOT replace contentGroup.innerHTML mid-hydration (that would recreate elements at opacity:1 / scaleX(1) and skip the 6-beat reveal!)
+    if (!isHydrating) {
+      contentGroup.innerHTML = `
+        <g class="lane-issue-ring-wrap" data-issue-ring="${escapeHtml(l.id)}">
+          ${renderSegmentedIssueRing(issueX, 0, l.stage, row.stepIdx, blocked, Boolean(pendingApr), row.pipeline)}
+        </g>
+        <text class="lane-issue-text" x="${issueX}" y="48" text-anchor="middle" fill="#F3F3F3" font-size="11.5" font-weight="700">${l.issueNumber ? `#${l.issueNumber} ` : ""}${escapeHtml(shortTitle)}</text>
+        <text class="lane-issue-text" x="${issueX}" y="63" text-anchor="middle" fill="${isTriage ? "#FCE181" : isResearch ? "#C4B5FD" : "#949494"}" font-size="10.5">${escapeHtml(row.pipeline.labels[row.stepIdx] || "")}</text>
+        <g class="lane-agent-card">
+          <rect class="lane-card-shell" x="${agentX}" y="-28" width="410" height="56" rx="8" fill="#1E1E1E" stroke="${pendingApr ? "#2EC4B6" : blocked ? "#F47067" : isTriage ? "#F2B84B" : isResearch ? "#A78BFA" : isRunning ? "#54B054" : age.stale ? "#F2B84B" : "#2D2D2D"}" stroke-width="${isRunning ? 1.8 : 1.4}"/>
+          <g class="lane-card-content">
+            ${lPct > 0 ? `<circle cx="${agentX + 28}" cy="0" r="${lr}" fill="none" stroke="${contextColor(lPct)}" stroke-width="3" stroke-dasharray="${lArc.toFixed(1)} ${lCirc.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${agentX + 28} 0)"/>` : ""}
+            <text x="${agentX + 28}" y="3.5" text-anchor="middle" fill="#F3F3F3" font-size="9" font-weight="700">${lPct.toFixed(0)}%</text>
+            ${isRunning ? `<circle class="worker-pulse" cx="${agentX + 58}" cy="-9" r="3.5" fill="${isTriage ? "#F2B84B" : isResearch ? "#A78BFA" : "#54B054"}"/>` : ""}
+            <text x="${agentX + (isRunning ? 67 : 54)}" y="-5" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(roleLabel)} · ${escapeHtml(l.activeModel)}</text>
+            <text x="${agentX + 54}" y="13" fill="${statusColor}" font-size="11">${escapeHtml(statusLine)}</text>
+            ${pendingApr && pendingApr.kind !== "handoff"
+              ? `<g data-quick-approve="${escapeHtml(pendingApr.id)}"><rect x="${agentX + 328}" y="-13" width="70" height="26" rx="4" fill="#0D2F30" stroke="#2EC4B6"/><text x="${agentX + 363}" y="4" text-anchor="middle" fill="#70ECE0" font-size="11" font-weight="600">Approve</text></g>`
+              : blocked || pendingApr?.kind === "handoff"
+                ? `<g data-quick-restart="${escapeHtml(l.id)}"><rect x="${agentX + 328}" y="-13" width="70" height="26" rx="4" fill="#3A1416" stroke="#F47067"/><text x="${agentX + 363}" y="4" text-anchor="middle" fill="#FF9F99" font-size="11" font-weight="600">Restart</text></g>`
+                : `<rect x="${agentX + 340}" y="-12" width="56" height="24" rx="4" fill="#242424" stroke="#3A3A3A"/><text x="${agentX + 368}" y="4" text-anchor="middle" fill="#C4C4C4" font-size="11" font-weight="600">${isLogOnly ? "Log" : "Diff"}</text>`
+            }
+          </g>
+        </g>
+      `;
+    }
+
+    if (isNew) {
+      hydrateLaneRow(g, pathEl, isRunning && !pendingApr, state.pendingHydrateDelayMs || 0);
+    }
   }
 }
 
@@ -451,6 +670,8 @@ function renderTopology() {
     const project = state.projects.find((p) => p.id === state.activeProjectId);
     if (project) return renderProjectTopology(project);
   }
+  const emptyHintEl = $("canvas-empty-hint");
+  if (emptyHintEl) emptyHintEl.classList.remove("visible");
   const svg = $("topology-svg");
   svg.dataset.viewKey = "hub";
   const projects = state.projects;
@@ -494,40 +715,50 @@ function renderTopology() {
 
     for (const ln of node.laneNodes) {
       const hasPending = state.approvals.some((a) => a.status === "pending" && a.laneId === ln.lane.id);
-      const lColor = hasPending ? "#2EC4B6" : ln.lane.contextStopped || ln.lane.stage === "blocked" ? "#F47067" : ln.lane.stage === "review" ? "#479EF5" : "#54B054";
+      const isRunning = ln.lane.status === "running" && !hasPending;
+      const lColor = hasPending ? "#2EC4B6" : ln.lane.contextStopped || ln.lane.stage === "blocked" ? "#F47067" : ln.lane.activeRole === "triage" ? "#F2B84B" : ln.lane.activeRole === "research" ? "#A78BFA" : ln.lane.stage === "review" ? "#479EF5" : "#54B054";
       const lDash = hasPending ? 'stroke-dasharray="7 5"' : "";
+      const lClass = isRunning ? 'class="spline-flowing"' : "";
       // Directly out of right edge of Project Ring (projX + 34) — ZERO dead space!
-      parts.push(`<path d="M ${projX + 34} ${node.cy} C ${projX + 120} ${node.cy}, ${laneX - 95} ${ln.y}, ${laneX} ${ln.y}" fill="none" stroke="${lColor}" stroke-width="2.5" ${lDash}/>`);
+      parts.push(`<path ${lClass} d="M ${projX + 34} ${node.cy} C ${projX + 120} ${node.cy}, ${laneX - 95} ${ln.y}, ${laneX} ${ln.y}" fill="none" stroke="${lColor}" stroke-width="2.5" ${lDash}/>`);
     }
   }
 
-  // 2. Central-Left HUB COORDINATOR Node (trackless context arc)
+  // 2. Central-Left HUB COORDINATOR Node (Double-walled Pointy-Top Hexagon — Portfolio Control Tower)
   const hubSelected = state.activeProjectId === "__hub__";
+  const hubPulseRings = hubSelected && state.chatPending
+    ? `<polygon class="coord-pulse-ring" points="${hexPoints(hubX, hubY, 50)}" stroke="#479EF5" stroke-linejoin="round"/>
+       <polygon class="coord-pulse-ring coord-pulse-ring-2" points="${hexPoints(hubX, hubY, 50)}" stroke="#479EF5" stroke-linejoin="round"/>`
+    : "";
   parts.push(`
     <g class="svg-node" data-node-hub="1" style="cursor:pointer">
-      <circle cx="${hubX}" cy="${hubY}" r="44" fill="#1E1E1E" stroke="${hubSelected ? "#77B7F7" : "#2D2D2D"}" stroke-width="${hubSelected ? 2.5 : 2}"/>
-      <path d="M${hubX - 12} ${hubY - 12} h10 v10 h-10 z M${hubX + 2} ${hubY - 12} h10 v10 h-10 z M${hubX - 12} ${hubY + 2} h10 v10 h-10 z M${hubX + 2} ${hubY + 2} h10 v10 h-10 z" fill="#77B7F7"/>
-      <text x="${hubX}" y="${hubY + 62}" text-anchor="middle" fill="#F3F3F3" font-size="12" font-weight="700">Hub Coordinator</text>
+      ${hubPulseRings}
+      <polygon points="${hexPoints(hubX, hubY, 50)}" fill="none" stroke="${hubSelected ? "rgba(119,183,247,0.45)" : "rgba(119,183,247,0.18)"}" stroke-width="1.5" stroke-linejoin="round"/>
+      <polygon points="${hexPoints(hubX, hubY, 43)}" fill="#1E1E1E" stroke="${hubSelected ? "#77B7F7" : "#2D2D2D"}" stroke-width="${hubSelected ? 2.5 : 2}" stroke-linejoin="round"/>
+      <path d="M${hubX - 11} ${hubY - 11} h9 v9 h-9 z M${hubX + 2} ${hubY - 11} h9 v9 h-9 z M${hubX - 11} ${hubY + 2} h9 v9 h-9 z M${hubX + 2} ${hubY + 2} h9 v9 h-9 z" fill="#77B7F7"/>
+      <text x="${hubX}" y="${hubY + 66}" text-anchor="middle" fill="#F3F3F3" font-size="12" font-weight="700">${hubSelected && state.chatPending ? "Working…" : "Hub Coordinator"}</text>
     </g>
   `);
 
-  // 3. Project Rings (trackless context arc + full-color icon + cleanly orbiting status icon + generous label below)
+  // 3. Project Orchestrator Nodes (Single Pointy-Top Hexagon + full-color icon + orbiting status badge)
   for (const node of projNodes) {
     const p = node.project;
     const selected = state.activeProjectId === p.id;
     const pct = Math.min(100, Math.max(0, Number(p.coordinatorContextPercent) || 0));
-    const rArc = 28;
+    const rArc = 24;
     const circ = 2 * Math.PI * rArc;
     const arcLen = (pct / 100) * circ;
     const shortLabel = (p.shortName || p.name).length > 18 ? `${(p.shortName || p.name).slice(0, 17)}…` : (p.shortName || p.name);
 
+    const hasRunningLane = node.laneNodes.some((ln) => ln.lane.status === "running");
     parts.push(`
       <g class="svg-node" data-project-node="${escapeHtml(p.id)}" data-cx="${projX}" data-cy="${node.cy}" style="cursor:pointer">
-        <circle cx="${projX}" cy="${node.cy}" r="34" fill="#1E1E1E" stroke="${selected ? "#77B7F7" : node.state.color}" stroke-width="${selected ? 2.5 : 2}"/>
-        ${pct > 0 ? `<circle cx="${projX}" cy="${node.cy}" r="${rArc}" fill="none" stroke="${contextColor(pct)}" stroke-width="3.5" stroke-dasharray="${arcLen.toFixed(1)} ${circ.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${projX} ${node.cy})"/>` : ""}
+        ${hasRunningLane ? `<polygon class="hub-proj-pulse" points="${hexPoints(projX, node.cy, 38)}" stroke="${node.state.color}" stroke-linejoin="round"/>` : ""}
+        <polygon points="${hexPoints(projX, node.cy, 38)}" fill="#1E1E1E" stroke="${selected ? "#77B7F7" : node.state.color}" stroke-width="${selected ? 2.5 : 2}" stroke-linejoin="round"/>
+        ${pct > 0 ? `<circle cx="${projX}" cy="${node.cy}" r="${rArc}" fill="none" stroke="${contextColor(pct)}" stroke-width="3" stroke-dasharray="${arcLen.toFixed(1)} ${circ.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${projX} ${node.cy})"/>` : ""}
         ${renderProjectIcon(p, projX, node.cy)}
-        ${renderOrbitBadge(projX, node.cy, 34, node.state.kind)}
-        <text x="${projX}" y="${node.cy + 52}" text-anchor="middle" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(shortLabel)}</text>
+        ${renderOrbitBadge(projX, node.cy, 38, node.state.kind)}
+        <text x="${projX}" y="${node.cy + 55}" text-anchor="middle" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(shortLabel)}</text>
       </g>
     `);
 
@@ -535,7 +766,8 @@ function renderTopology() {
     for (const ln of node.laneNodes) {
       const l = ln.lane;
       const pendingApr = state.approvals.find((a) => a.status === "pending" && a.laneId === l.id);
-      const border = pendingApr ? "#2EC4B6" : l.contextStopped || l.stage === "blocked" ? "#F47067" : "#2D2D2D";
+      const isRunning = l.status === "running" && !pendingApr;
+      const border = pendingApr ? "#2EC4B6" : l.contextStopped || l.stage === "blocked" ? "#F47067" : isRunning ? "#54B054" : "#2D2D2D";
       const lPct = Math.min(100, Math.max(0, Number(l.contextPercent) || 0));
       const lr = 13;
       const lCirc = 2 * Math.PI * lr;
@@ -544,10 +776,11 @@ function renderTopology() {
 
       parts.push(`
         <g class="svg-node" data-lane-inspect="${escapeHtml(l.id)}" style="cursor:pointer">
-          <rect x="${laneX}" y="${ln.y - 25}" width="400" height="50" rx="8" fill="#1E1E1E" stroke="${border}" stroke-width="1.3"/>
+          <rect x="${laneX}" y="${ln.y - 25}" width="400" height="50" rx="8" fill="#1E1E1E" stroke="${border}" stroke-width="${isRunning ? 1.6 : 1.3}"/>
           ${lPct > 0 ? `<circle cx="${laneX + 26}" cy="${ln.y}" r="${lr}" fill="none" stroke="${contextColor(lPct)}" stroke-width="3" stroke-dasharray="${lArc.toFixed(1)} ${lCirc.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${laneX + 26} ${ln.y})"/>` : ""}
           <text x="${laneX + 26}" y="${ln.y + 3.5}" text-anchor="middle" fill="#F3F3F3" font-size="9" font-weight="700">${lPct.toFixed(0)}%</text>
-          <text x="${laneX + 50}" y="${ln.y - 4}" fill="#F3F3F3" font-size="12" font-weight="600">${l.issueNumber ? `#${l.issueNumber} ` : ""}${escapeHtml(titleShort)}</text>
+          ${isRunning ? `<circle class="worker-pulse" cx="${laneX + 54}" cy="${ln.y - 8}" r="3.2" fill="#54B054"/>` : ""}
+          <text x="${laneX + (isRunning ? 63 : 50)}" y="${ln.y - 4}" fill="#F3F3F3" font-size="12" font-weight="600">${l.issueNumber ? `#${l.issueNumber} ` : ""}${escapeHtml(titleShort)}</text>
           <text x="${laneX + 50}" y="${ln.y + 13}" fill="#949494" font-size="11">${escapeHtml(l.activeModel)} · ${escapeHtml(l.stage.replaceAll("_", " "))} · ${escapeHtml(l.status)}</text>
           ${pendingApr && pendingApr.kind !== "handoff"
             ? `<g data-quick-approve="${escapeHtml(pendingApr.id)}"><rect x="${laneX + 318}" y="${ln.y - 13}" width="70" height="26" rx="4" fill="#0D2F30" stroke="#2EC4B6"/><text x="${laneX + 353}" y="${ln.y + 4}" text-anchor="middle" fill="#70ECE0" font-size="11" font-weight="600">Approve</text></g>`
@@ -626,12 +859,14 @@ function showIssueStepPopover(laneId, nodeEl) {
   if (!lane) return;
   activePopoverProjectId = `lane:${laneId}`;
 
-  const idx = normalizeStageIndex(lane.stage);
+  const pipeline = getLanePipeline(lane);
+  const idx = normalizeStageIndex(lane.stage, lane);
   const blocked = lane.stage === "blocked" || lane.contextStopped;
-  const rows = STEP_LABELS.map((label, i) => {
+  const total = pipeline.labels.length;
+  const rows = pipeline.labels.map((label, i) => {
     const mark = blocked && i === idx ? "⬢" : i < idx ? "✓" : i === idx ? "●" : "○";
-    const color = blocked && i === idx ? "var(--danger-fg)" : i < idx ? "var(--ok-fg)" : i === idx ? "var(--brand-fg)" : "var(--fg-muted)";
-    return `<div style="color:${color}">${mark} ${i + 1}/5 ${label}${i === idx ? " (current)" : ""}</div>`;
+    const color = blocked && i === idx ? "var(--danger-fg)" : i < idx ? "var(--ok-fg)" : i === idx ? (lane.activeRole === "triage" ? "#FCE181" : lane.activeRole === "research" ? "#C4B5FD" : "var(--brand-fg)") : "var(--fg-muted)";
+    return `<div style="color:${color}">${mark} ${i + 1}/${total} ${label}${i === idx ? " (current)" : ""}</div>`;
   }).join("");
 
   pop.innerHTML = `
@@ -649,6 +884,42 @@ function showIssueStepPopover(laneId, nodeEl) {
   pop.hidden = false;
 }
 
+function extractDockUrlHost(previewText) {
+  if (!previewText) return null;
+  const m = String(previewText).match(/https?:\/\/[^\s"'<>]+/i);
+  if (!m) return null;
+  try {
+    const u = new URL(m[0]);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+function formatDockPreview(raw) {
+  if (!raw) return "";
+  const str = String(raw).trim();
+  if (str.startsWith("{")) {
+    try {
+      const obj = JSON.parse(str);
+      if (obj.url) return `URL: ${obj.url}`;
+      if (obj.fullCommandText) return obj.fullCommandText;
+      if (obj.command) return obj.command;
+      if (obj.path) return `${obj.kind || "path"}: ${obj.path}`;
+      if (obj.fileName) return `${obj.kind || "file"}: ${obj.fileName}`;
+      if (obj.intention) return obj.intention;
+    } catch {
+      // Fallback: extract "url":"..." even if JSON was truncated at 240 chars
+      const urlMatch = str.match(/"url"\s*:\s*"([^"]+)/);
+      if (urlMatch) return `URL: ${urlMatch[1]}`;
+      const intMatch = str.match(/"intention"\s*:\s*"([^"]+)/);
+      if (intMatch) return intMatch[1];
+    }
+  }
+  return str;
+}
+
 // 2B Collapsible FIFO Action Queue Dock (keyed DOM reconciliation — preserves existing cards so animations actually play!)
 function renderActionDock() {
   const pending = state.approvals
@@ -662,12 +933,13 @@ function renderActionDock() {
   const track = $("dock-track");
   const pendingIds = new Set(pending.map((p) => p.id));
 
-  // Dehydrate resolved cards smoothly instead of snapping them away
+  // Dehydrate resolved cards smoothly instead of snapping them away (and ALWAYS remove .leaving cards!)
   for (const el of [...track.querySelectorAll("[data-dock-card]")]) {
     if (!pendingIds.has(el.dataset.dockCard)) {
-      if (!el.classList.contains("leaving")) {
+      if (el.dataset.removing !== "1") {
+        el.dataset.removing = "1";
         el.classList.add("leaving");
-        setTimeout(() => el.remove(), 260);
+        setTimeout(() => el.remove(), 250);
       }
     }
   }
@@ -675,19 +947,26 @@ function renderActionDock() {
   // Hydrate ONLY newly arrived cards (existing cards stay untouched in the DOM!)
   for (const item of pending) {
     if (track.querySelector(`[data-dock-card="${CSS.escape(item.id)}"]`)) continue;
+    const lane = item.laneId ? state.lanes.find((l) => l.id === item.laneId) : null;
+    const laneLabel = lane
+      ? `${lane.issueNumber ? `#${lane.issueNumber} ` : ""}${lane.title}`
+      : item.projectId;
+    const cleanCmd = formatDockPreview(item.commandPreview);
+    const urlHost = item.kind === "permission" && !item.payload?.shipApproval ? extractDockUrlHost(cleanCmd) : null;
     const card = document.createElement("article");
     card.className = "dock-card";
     card.dataset.dockCard = item.id;
     card.innerHTML = `
-      <div class="dock-card-kind">${escapeHtml(item.kind)} · ${escapeHtml(item.projectId)}</div>
+      <div class="dock-card-kind" title="${escapeHtml(laneLabel)}">${escapeHtml(item.kind)} · ${escapeHtml(laneLabel)}</div>
       <div class="dock-card-body" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
-      ${item.commandPreview ? `<div class="dock-card-cmd" title="${escapeHtml(item.commandPreview)}">${escapeHtml(item.commandPreview)}</div>` : ""}
+      ${cleanCmd ? `<div class="dock-card-cmd" title="${escapeHtml(cleanCmd)}">${escapeHtml(cleanCmd)}</div>` : ""}
       <div class="dock-card-actions">
         ${item.payload?.shipApproval
           ? `<button type="button" class="btn btn-primary btn-xs" data-dock-action="review-ship" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId)}">Review &amp; Ship</button>`
           : item.kind === "handoff" && item.laneId
             ? `<button type="button" class="btn btn-primary btn-xs" data-dock-action="restart" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId)}">Checkpoint &amp; Restart</button>`
             : `<button type="button" class="btn btn-primary btn-xs" data-dock-action="approve" data-approval-id="${escapeHtml(item.id)}">Approve</button>
+               ${urlHost ? `<button type="button" class="btn btn-subtle btn-xs" data-dock-action="approve-host" data-approval-id="${escapeHtml(item.id)}" data-url-host="${escapeHtml(urlHost)}" title="Approve all requests to ${escapeHtml(urlHost)}">Approve ${escapeHtml(urlHost)}</button>` : ""}
                <button type="button" class="btn btn-danger btn-xs" data-dock-action="deny" data-approval-id="${escapeHtml(item.id)}">Deny</button>`
         }
       </div>
@@ -805,9 +1084,12 @@ function renderChat() {
   const isHub = state.activeProjectId === "__hub__";
   const project = isHub ? null : state.projects.find((p) => p.id === state.activeProjectId);
   const coordModel = state.routing?.roles?.coordinator?.models?.[0] || "gemini-4-neon";
+  const scope = project ? "project" : "hub";
+  $("canvas-viewport").dataset.viewScope = scope;
+  document.querySelector(".chat-pane")?.setAttribute("data-view-scope", scope);
   $("coord-identity").innerHTML = project
-    ? `<span class="coord-title">${escapeHtml(project.name)} Coordinator</span><span class="muted-label">Project view · ${escapeHtml(project.repo)}</span>`
-    : `<span class="coord-title">Hub Coordinator</span><span class="muted-label">All projects · cross-project tools &amp; supervision</span>`;
+    ? `<div class="coord-identity-row">${project.iconSvg ? `<span class="coord-icon-mini">${project.iconSvg}</span>` : ""}<div><div style="display:flex;align-items:center;gap:6px"><span class="coord-title">${escapeHtml(project.name)} Coordinator</span><span class="tag tag-ok">PROJECT</span></div><span class="muted-label">${escapeHtml(project.repo)}</span></div></div>`
+    : `<div class="coord-identity-row"><div><div style="display:flex;align-items:center;gap:6px"><span class="coord-title">Hub Coordinator</span><span class="tag tag-brand">HUB</span></div><span class="muted-label">All projects · portfolio supervision</span></div></div>`;
   $("coord-model-badge").textContent = coordModel;
   $("chat-input").placeholder = project
     ? `Direct ${project.name} Coordinator... (Shift+Enter for new line)`
@@ -827,11 +1109,23 @@ function renderChat() {
   );
   if (state.streamingReply) {
     htmlParts.push(`<div class="chat-msg assistant"><div class="chat-msg-meta">${escapeHtml(coordModel)} · responding</div><div class="chat-msg-body">${renderSafeMarkdown(state.streamingReply)}</div></div>`);
-  } else if (state.chatPending) {
-    htmlParts.push(`<div class="chat-msg assistant"><div class="chat-msg-meta">${escapeHtml(coordModel)}</div><div class="chat-thinking"><span class="pulse-dot"></span><span>${escapeHtml(state.chatActivity || "Thinking…")}</span></div></div>`);
   }
   container.innerHTML = htmlParts.join("");
   container.scrollTop = container.scrollHeight;
+  renderChatWorkingBar();
+}
+
+function renderChatWorkingBar() {
+  const bar = $("chat-working-bar");
+  if (!bar) return;
+  if (!state.chatPending) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const elapsedSec = state.chatStartedAt ? Math.max(0, Math.floor((Date.now() - state.chatStartedAt) / 1000)) : 0;
+  const activity = state.chatActivity || "Working…";
+  $("chat-working-text").textContent = `Working · ${elapsedSec}s — ${activity}`;
 }
 
 function renderSpendModal() {
@@ -863,15 +1157,29 @@ function renderSpendModal() {
   `;
 }
 
-function syncCanvasGrid() {
+function syncCanvasGrid({ positionOnly = false } = {}) {
   const vp = $("canvas-viewport");
   if (!vp) return;
-  const spacing = Math.max(8, 24 * state.pan.scale);
-  vp.style.backgroundSize = `${spacing.toFixed(1)}px ${spacing.toFixed(1)}px`;
-  vp.style.backgroundPosition = `${Math.round(state.pan.x)}px ${Math.round(state.pan.y)}px`;
+  if (!positionOnly) {
+    const base = vp.dataset.viewScope === "hub" ? 40 : 24;
+    const spacing = Math.max(8, base * state.pan.scale);
+    const sizeStr = `${spacing.toFixed(2)}px ${spacing.toFixed(2)}px`;
+    if (vp.style.backgroundSize !== sizeStr) {
+      vp.style.backgroundSize = sizeStr;
+    }
+  }
+  vp.style.backgroundPosition = `${state.pan.x.toFixed(2)}px ${state.pan.y.toFixed(2)}px`;
 }
 
-function fitGraphToViewport() {
+let fitAnimRaf = null;
+function cancelFitAnim() {
+  if (fitAnimRaf) {
+    cancelAnimationFrame(fitAnimRaf);
+    fitAnimRaf = null;
+  }
+}
+
+function fitGraphToViewport({ animate = true } = {}) {
   const g = document.getElementById("graph-transform");
   const vp = $("canvas-viewport");
   if (!g || !vp) return;
@@ -889,27 +1197,94 @@ function fitGraphToViewport() {
   const padBottom = 96; // keep clear of bottom legend & zoom controls
   const availW = Math.max(200, vpRect.width - padX * 2);
   const availH = Math.max(180, vpRect.height - padTop - padBottom);
-  const scale = Math.min(1.05, Math.max(0.55, Math.min(availW / bbox.width, availH / bbox.height)));
+  const targetScale = Math.round(Math.min(1.05, Math.max(0.55, Math.min(availW / bbox.width, availH / bbox.height))) * 100) / 100;
   const cx = bbox.x + bbox.width / 2;
   const cy = bbox.y + bbox.height / 2;
-  state.pan.scale = Math.round(scale * 100) / 100;
-  state.pan.x = Math.round(vpRect.width / 2 - cx * state.pan.scale);
-  state.pan.y = Math.round(padTop + availH / 2 - cy * state.pan.scale);
-  g.setAttribute("transform", `translate(${state.pan.x}, ${state.pan.y}) scale(${state.pan.scale})`);
-  syncCanvasGrid();
+  const targetX = Math.round(vpRect.width / 2 - cx * targetScale);
+  const targetY = Math.round(padTop + availH / 2 - cy * targetScale);
+
+  cancelFitAnim();
+  const dx = Math.abs(targetX - state.pan.x);
+  const dy = Math.abs(targetY - state.pan.y);
+  const ds = Math.abs(targetScale - state.pan.scale);
   state.needsFit = false;
+
+  if (!animate || (dx < 1 && dy < 1 && ds < 0.005)) {
+    state.pan.scale = targetScale;
+    state.pan.x = targetX;
+    state.pan.y = targetY;
+    g.setAttribute("transform", `translate(${state.pan.x}, ${state.pan.y}) scale(${state.pan.scale})`);
+    syncCanvasGrid();
+    return;
+  }
+
+  const fromX = state.pan.x;
+  const fromY = state.pan.y;
+  const fromS = state.pan.scale;
+  const scaleChanged = Math.abs(targetScale - fromS) > 0.005;
+  const start = performance.now();
+  const duration = 480;
+  const easeOut = (t) => 1 - Math.pow(1 - t, 4);
+  const step = (now) => {
+    const t = Math.min(1, (now - start) / duration);
+    const e = easeOut(t);
+    state.pan.x = fromX + (targetX - fromX) * e;
+    state.pan.y = fromY + (targetY - fromY) * e;
+    state.pan.scale = fromS + (targetScale - fromS) * e;
+    const curG = document.getElementById("graph-transform");
+    if (curG) {
+      curG.setAttribute(
+        "transform",
+        `translate(${state.pan.x.toFixed(2)}, ${state.pan.y.toFixed(2)}) scale(${state.pan.scale.toFixed(4)})`,
+      );
+    }
+    syncCanvasGrid({ positionOnly: !scaleChanged });
+    if (t < 1) {
+      fitAnimRaf = requestAnimationFrame(step);
+    } else {
+      fitAnimRaf = null;
+      state.pan.x = targetX;
+      state.pan.y = targetY;
+      state.pan.scale = targetScale;
+      if (curG) curG.setAttribute("transform", `translate(${targetX}, ${targetY}) scale(${targetScale})`);
+      syncCanvasGrid();
+    }
+  };
+  fitAnimRaf = requestAnimationFrame(step);
 }
 
 let lastRenderedLaneCount = -1;
+let recenterTimer = null;
 function renderAll() {
   renderBreadcrumbAndToolbar();
-  renderTopology();
   const visibleCount = state.activeProjectId === "__hub__"
     ? state.lanes.length
     : state.lanes.filter((l) => l.projectId === state.activeProjectId).length;
-  if (state.needsFit || visibleCount !== lastRenderedLaneCount) {
+  const isInitialFit = state.needsFit;
+  const expandingFromEmpty = !isInitialFit && lastRenderedLaneCount === 0 && visibleCount > 0;
+  const emptyingToZero = !isInitialFit && lastRenderedLaneCount > 0 && visibleCount === 0;
+
+  // When transitioning 0 -> >0 lanes, hold new lane hydration until the Coordinator glides left smoothly.
+  state.pendingHydrateDelayMs = expandingFromEmpty ? 280 : 0;
+  renderTopology();
+  state.pendingHydrateDelayMs = 0;
+
+  if (isInitialFit) {
+    clearTimeout(recenterTimer);
     lastRenderedLaneCount = visibleCount;
-    fitGraphToViewport();
+    fitGraphToViewport({ animate: false });
+  } else if (emptyingToZero) {
+    clearTimeout(recenterTimer);
+    lastRenderedLaneCount = visibleCount;
+    // Let the last lane finish dehydrating before smoothly gliding the Coordinator back to center.
+    recenterTimer = setTimeout(() => {
+      recenterTimer = null;
+      fitGraphToViewport({ animate: true });
+    }, 980);
+  } else if (visibleCount !== lastRenderedLaneCount) {
+    clearTimeout(recenterTimer);
+    lastRenderedLaneCount = visibleCount;
+    fitGraphToViewport({ animate: true });
   }
   renderActionDock();
   renderTelemetry();
@@ -963,6 +1338,14 @@ function connectSse() {
     }
     refreshBootstrap().catch(() => {});
   });
+  es.addEventListener("lane.activity", (e) => {
+    const evt = JSON.parse(e.data);
+    if (evt.payload?.laneId) {
+      if (!state.laneActivity) state.laneActivity = {};
+      state.laneActivity[evt.payload.laneId] = evt.payload.text || "";
+      renderTopology();
+    }
+  });
   for (const evt of ["lane.updated", "approval.created", "approval.resolved", "spend.updated", "project.updated"]) {
     es.addEventListener(evt, () => refreshBootstrap().catch(() => {}));
   }
@@ -980,6 +1363,7 @@ viewport.addEventListener("pointerdown", (e) => {
   ) return;
   hideProjectPopover();
   $("project-switcher-menu").hidden = true;
+  cancelFitAnim();
   dragStart = { x: e.clientX - state.pan.x, y: e.clientY - state.pan.y };
   viewport.classList.add("dragging");
   viewport.setPointerCapture(e.pointerId);
@@ -999,6 +1383,7 @@ viewport.addEventListener("pointermove", (e) => {
 viewport.addEventListener("pointerup", () => { dragStart = null; viewport.classList.remove("dragging"); });
 viewport.addEventListener("wheel", (e) => {
   e.preventDefault();
+  cancelFitAnim();
   const factor = e.deltaY < 0 ? 1.08 : 0.92;
   state.pan.scale = Math.min(2, Math.max(0.5, state.pan.scale * factor));
   applyGraphTransform();
@@ -1125,6 +1510,15 @@ $("project-toolbar").addEventListener("click", async (e) => {
       const next = !proj?.autoMerge;
       await api(`/api/projects/${encodeURIComponent(pid)}/auto-merge`, { method: "POST", body: { enabled: next } });
       showToast(next ? "Auto-Merge ON (human-test issues still require your sign-off)." : "Ship mode set to Manual Approval.");
+    } else if (ctrl === "stop-all-lanes") {
+      const res = await api(`/api/projects/${encodeURIComponent(pid)}/lanes/stop-all`, { method: "POST", body: {} });
+      showToast(`Stopped ${res.count} active agent(s). Worktrees preserved.`);
+    } else if (ctrl === "resume-all-lanes") {
+      const res = await api(`/api/projects/${encodeURIComponent(pid)}/lanes/resume-all`, { method: "POST", body: {} });
+      showToast(`Resumed ${res.count} agent(s) directly (0 coordinator tokens).`);
+    } else if (ctrl === "file-issue") {
+      openFileIssueModal(pid);
+      return;
     } else if (ctrl === "sync-issues") {
       await api(`/api/projects/${encodeURIComponent(pid)}/sync-issues`, { method: "POST", body: {} });
       showToast("Synced GitHub issues.");
@@ -1228,21 +1622,68 @@ $("dock-track").addEventListener("click", async (e) => {
     return openShipModal(approvalId, laneId);
   }
   const card = btn.closest(".dock-card");
-  if (card) card.classList.add("leaving");
+  if (card) {
+    card.dataset.removing = "1";
+    card.classList.add("leaving");
+  }
   try {
     if (action === "restart" && laneId) {
       await api(`/api/lanes/${encodeURIComponent(laneId)}/checkpoint-restart`, { method: "POST", body: {} });
+    } else if (action === "approve-host") {
+      const host = btn.dataset.urlHost;
+      await api(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
+        method: "POST",
+        body: { status: "approved", allowUrlHost: host },
+      });
+      // Also resolve any other currently pending cards for the same host immediately in UI/server
+      const sameHost = state.approvals.filter(
+        (a) => a.status === "pending" && a.id !== approvalId && a.kind === "permission" && extractDockUrlHost(formatDockPreview(a.commandPreview)) === host,
+      );
+      if (sameHost.length) {
+        await Promise.all(
+          sameHost.map((a) =>
+            api(`/api/approvals/${encodeURIComponent(a.id)}/decide`, {
+              method: "POST",
+              body: { status: "approved", decisionNote: `Approved base URL ${host}` },
+            }).catch(() => {}),
+          ),
+        );
+      }
+      showToast(`Approved ${host} (${sameHost.length + 1} queued request(s) + future pages).`);
     } else {
       await api(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
         method: "POST",
         body: { status: action === "approve" ? "approved" : "denied" },
       });
     }
-    setTimeout(() => refreshBootstrap().catch(() => {}), 260);
+    setTimeout(() => {
+      card?.remove();
+      refreshBootstrap().catch(() => {});
+    }, 250);
   } catch (err) {
-    if (card) card.classList.remove("leaving");
+    if (card) {
+      delete card.dataset.removing;
+      card.classList.remove("leaving");
+    }
     showToast(err.message);
   }
+});
+
+function stepActionDock(dir) {
+  const track = $("dock-track");
+  const firstCard = track?.querySelector(".dock-card:not(.leaving)");
+  if (!track || !firstCard) return;
+  const stride = Math.round(firstCard.getBoundingClientRect().width + 10);
+  const currentIndex = Math.round(track.scrollLeft / stride);
+  const nextIndex = Math.max(0, currentIndex + dir);
+  track.scrollTo({ left: nextIndex * stride, behavior: "smooth" });
+}
+
+$("btn-dock-prev").addEventListener("click", () => stepActionDock(-1));
+$("btn-dock-next").addEventListener("click", () => stepActionDock(1));
+$("action-dock").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") { e.preventDefault(); stepActionDock(-1); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); stepActionDock(1); }
 });
 
 $("btn-toggle-dock").addEventListener("click", () => {
@@ -1282,6 +1723,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   if (!content || state.chatPending) return;
   $("chat-input").value = "";
   state.chatPending = true;
+  state.chatStartedAt = Date.now();
   state.chatActivity = "Thinking…";
   state.optimisticUserMsg = content;
   state.streamingReply = "";
@@ -1289,6 +1731,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   $("chat-send-btn").textContent = "Working…";
   document.querySelectorAll("[data-quick-prompt]").forEach((b) => { b.disabled = true; });
   renderChat();
+  renderTopology();
   try {
     await api("/api/coordinator/chat", { method: "POST", body: { projectId: state.activeProjectId, content } });
     await refreshBootstrap();
@@ -1296,6 +1739,7 @@ $("chat-form").addEventListener("submit", async (e) => {
     showToast(err.message);
   } finally {
     state.chatPending = false;
+    state.chatStartedAt = null;
     state.chatActivity = "";
     state.optimisticUserMsg = null;
     state.streamingReply = "";
@@ -1303,10 +1747,25 @@ $("chat-form").addEventListener("submit", async (e) => {
     $("chat-send-btn").textContent = "Send";
     document.querySelectorAll("[data-quick-prompt]").forEach((b) => { b.disabled = false; });
     renderChat();
+    renderTopology();
   }
 });
 
-// Read-only Evidence Inspector emergency actions (Stop / Discard only — routing stays with the Coordinator)
+// Evidence Inspector direct worker lifecycle controls (Resume / Stop / Discard — zero Coordinator tokens)
+$("btn-diff-resume").addEventListener("click", async () => {
+  if (!state.inspectedLaneId) return;
+  try {
+    await api(`/api/lanes/${encodeURIComponent(state.inspectedLaneId)}/resume`, {
+      method: "POST",
+      body: {},
+    });
+    $("modal-diff").close();
+    showToast("Resumed worker with full issue context.");
+    await refreshBootstrap();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
 $("btn-diff-stop").addEventListener("click", async () => {
   if (!state.inspectedLaneId) return;
   await api(`/api/lanes/${encodeURIComponent(state.inspectedLaneId)}/stop`, { method: "POST", body: {} });
@@ -1365,7 +1824,432 @@ $("form-project").addEventListener("submit", async (e) => {
   }
 });
 
+// --- Phase 2 UI: Manual Issue Filing, Weekly Updates (5->3 Stoplight), Capability Library & Knowledge Base ---
+function syncIssuePriorityOptions() {
+  const isBug = $("issue-type").value === "bug";
+  const sel = $("issue-priority");
+  for (const opt of sel.options) {
+    opt.disabled = isBug && !["P0", "P1"].includes(opt.value);
+  }
+  if (isBug && !["P0", "P1"].includes(sel.value)) {
+    sel.value = "P1";
+  }
+}
+$("issue-type").addEventListener("change", syncIssuePriorityOptions);
+
+function openFileIssueModal(defaultProjectId = null) {
+  const sel = $("issue-project-id");
+  sel.innerHTML = state.projects
+    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.repo)})</option>`)
+    .join("");
+  const target = defaultProjectId || (state.activeProjectId !== "__hub__" ? state.activeProjectId : state.projects[0]?.id);
+  if (target) sel.value = target;
+  $("issue-title").value = "";
+  $("issue-lane").value = "";
+  $("issue-body").value = "";
+  $("issue-start-worker").checked = false;
+  syncIssuePriorityOptions();
+  $("modal-file-issue").showModal();
+  $("issue-title").focus();
+}
+
+$("form-file-issue").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pid = $("issue-project-id").value;
+  if (!pid) return;
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(pid)}/issues`, {
+      method: "POST",
+      body: {
+        title: $("issue-title").value.trim(),
+        type: $("issue-type").value,
+        priority: $("issue-priority").value,
+        lane: $("issue-lane").value.trim() || null,
+        body: $("issue-body").value.trim(),
+        startWorker: $("issue-start-worker").checked,
+      },
+    });
+    $("modal-file-issue").close();
+    showToast(`Filed #${res.issue?.number || "new"} (${res.issue?.type}, ${res.issue?.priority})${res.lane ? " & started worker" : ""}.`);
+    await refreshBootstrap();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+let weeklyState = { overview: null, activeDraftId: null };
+async function renderWeeklyModal() {
+  const overview = await api("/api/weekly/overview");
+  weeklyState.overview = overview;
+  const draft =
+    (weeklyState.activeDraftId && overview.drafts.find((d) => d.id === weeklyState.activeDraftId)) ||
+    overview.drafts[0] ||
+    null;
+  weeklyState.activeDraftId = draft?.id || null;
+
+  const projectRows = overview.projects
+    .map((p) => `
+      <div class="p2-row">
+        <div>
+          <strong>${escapeHtml(p.name)}</strong>
+          <span class="tag ${p.lockedExcluded ? "tag-subtle" : "tag-brand"}">${escapeHtml(p.category)}</span>
+        </div>
+        ${p.lockedExcluded
+          ? `<span class="tag tag-subtle" title="Personal projects are permanently excluded from work updates">Locked: Excluded</span>`
+          : `<button type="button" class="btn ${p.includeInWeekly ? "btn-primary" : "btn-subtle"} btn-xs" data-wk-toggle="${escapeHtml(p.id)}" data-wk-next="${!p.includeInWeekly}">${p.includeInWeekly ? "Included in Weekly" : "Excluded"}</button>`
+        }
+      </div>
+    `)
+    .join("");
+
+  let draftHtml = `<div class="muted-label">No weekly draft yet. Click "Prepare 5 Candidates" to build a Stoplight Summary from included work projects.</div>`;
+  if (draft) {
+    const selectedSet = new Set(draft.selectedIndices || []);
+    const highlightMap = new Map((draft.approvedHighlights || []).map((h) => [h.index, h.text]));
+    const candRows = draft.candidates.length
+      ? draft.candidates
+          .map((c) => `
+            <div class="candidate-row">
+              <div class="candidate-head">
+                <input type="checkbox" data-wk-cand="${c.index}" ${selectedSet.has(c.index) ? "checked" : ""}>
+                <strong>#${c.index} · ${escapeHtml(c.projectLabel)}</strong>
+                <span class="tag tag-subtle">${escapeHtml(c.stageLabel)}</span>
+                <span class="muted-label">${escapeHtml(c.eventDate)}</span>
+              </div>
+              <input type="text" class="ide-input" data-wk-edit="${c.index}" value="${escapeHtml(highlightMap.get(c.index) || c.text)}">
+            </div>
+          `)
+          .join("")
+      : `<div class="muted-label">No status events in ${escapeHtml(draft.startDate)} to ${escapeHtml(draft.endDate)} for included work projects.</div>`;
+
+    const emailSection = draft.emailMarkdown
+      ? `
+        <div class="p2-section">
+          <div class="modal-header">
+            <span class="telemetry-label">APPROVED OUTLOOK-READY EMAIL (${escapeHtml(draft.startDate)} → ${escapeHtml(draft.endDate)})</span>
+            <button type="button" class="btn btn-primary btn-xs" data-wk-copy-outlook="${escapeHtml(draft.id)}">Copy for Outlook</button>
+          </div>
+          <pre class="code-block" style="max-height:220px">${escapeHtml(draft.emailMarkdown)}</pre>
+        </div>
+        ${(draft.monthlyNarratives || []).length ? `
+          <div class="p2-section">
+            <span class="telemetry-label">ALIGNED MONTHLY NARRATIVES (YEAR-END ARCHIVE)</span>
+            ${draft.monthlyNarratives.map((n) => `<pre class="code-block" style="max-height:140px">${escapeHtml(n.markdown)}</pre>`).join("")}
+          </div>
+        ` : ""}
+      `
+      : "";
+
+    draftHtml = `
+      <div class="p2-section">
+        <div class="modal-header">
+          <span class="telemetry-label">STOPLIGHT CANDIDATES (${escapeHtml(draft.startDate)} → ${escapeHtml(draft.endDate)} · ${escapeHtml(draft.status)})</span>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn btn-subtle btn-xs" data-wk-select="${escapeHtml(draft.id)}">Save Pick-3 Wording</button>
+            <button type="button" class="btn btn-primary btn-xs" data-wk-approve="${escapeHtml(draft.id)}" ${draft.approvedHighlights?.length ? "" : "disabled"}>Approve &amp; Compose Email</button>
+          </div>
+        </div>
+        <div class="muted-label">Pick up to 3 candidates, refine plain-English wording, then approve to generate Outlook HTML + monthly narratives.</div>
+        ${candRows}
+      </div>
+      ${emailSection}
+    `;
+  }
+
+  const workProjects = overview.projects.filter((p) => !p.lockedExcluded);
+  $("weekly-modal-body").innerHTML = `
+    <div class="p2-section">
+      <div class="modal-header">
+        <span class="telemetry-label">PROJECT WEEKLY INCLUSION (PERSONAL PERMANENTLY EXCLUDED)</span>
+        <button type="button" class="btn btn-primary btn-xs" data-wk-prepare="1">Prepare 5 Candidates</button>
+      </div>
+      ${projectRows || `<div class="muted-label">No enrolled projects.</div>`}
+    </div>
+    <div class="p2-section">
+      <span class="telemetry-label">LOG MANUAL / OFF-CADENCE STATUS EVENT</span>
+      <div class="form-row-2">
+        <select id="wk-evt-project" class="ide-select">${workProjects.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("")}</select>
+        <select id="wk-evt-stage" class="ide-select">
+          <option value="shipped">Shipped</option>
+          <option value="prototyped">Prototyped</option>
+          <option value="in_review">In Review</option>
+          <option value="designed">Designed</option>
+          <option value="scoped">Scoped</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px">
+        <input id="wk-evt-outcome" class="ide-input" type="text" placeholder="Plain-English outcome (what became possible or decided)" style="flex:1">
+        <button type="button" class="btn btn-subtle btn-xs" data-wk-add-event="1">Log Event</button>
+      </div>
+    </div>
+    ${draftHtml}
+  `;
+}
+
+async function openWeeklyModal() {
+  try {
+    await renderWeeklyModal();
+    $("modal-weekly").showModal();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+$("weekly-modal-body").addEventListener("click", async (e) => {
+  const toggleBtn = e.target.closest("[data-wk-toggle]");
+  if (toggleBtn) {
+    try {
+      await api(`/api/projects/${encodeURIComponent(toggleBtn.dataset.wkToggle)}/weekly-inclusion`, {
+        method: "POST",
+        body: { includeInWeekly: toggleBtn.dataset.wkNext === "true" },
+      });
+      await renderWeeklyModal();
+      await refreshBootstrap();
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+  if (e.target.closest("[data-wk-add-event]")) {
+    const pid = $("wk-evt-project")?.value;
+    const outcome = $("wk-evt-outcome")?.value.trim();
+    if (!pid || !outcome) return showToast("Choose a work project and enter a plain-English outcome.");
+    try {
+      await api("/api/weekly/events", {
+        method: "POST",
+        body: { projectId: pid, headline: outcome, outcome, stageLabel: $("wk-evt-stage")?.value || "shipped" },
+      });
+      showToast("Status event logged.");
+      await renderWeeklyModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+  if (e.target.closest("[data-wk-prepare]")) {
+    try {
+      const draft = await api("/api/weekly/drafts/prepare", { method: "POST", body: {} });
+      weeklyState.activeDraftId = draft.id;
+      showToast(`Prepared ${draft.candidates.length} Stoplight candidate(s).`);
+      await renderWeeklyModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+  const selectBtn = e.target.closest("[data-wk-select]");
+  if (selectBtn) {
+    const draftId = selectBtn.dataset.wkSelect;
+    const selectedIndices = [...$("weekly-modal-body").querySelectorAll("[data-wk-cand]:checked")].map((el) => Number(el.dataset.wkCand));
+    const wordingEdits = {};
+    for (const el of $("weekly-modal-body").querySelectorAll("[data-wk-edit]")) {
+      wordingEdits[el.dataset.wkEdit] = el.value.trim();
+    }
+    try {
+      await api(`/api/weekly/drafts/${encodeURIComponent(draftId)}/select`, {
+        method: "POST",
+        body: { selectedIndices, wordingEdits },
+      });
+      showToast("Saved pick-3 wording. Review and click Approve & Compose Email.");
+      await renderWeeklyModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+  const approveBtn = e.target.closest("[data-wk-approve]");
+  if (approveBtn) {
+    try {
+      await api(`/api/weekly/drafts/${encodeURIComponent(approveBtn.dataset.wkApprove)}/approve`, { method: "POST", body: {} });
+      showToast("Weekly email & monthly narratives composed.");
+      await renderWeeklyModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+  const copyBtn = e.target.closest("[data-wk-copy-outlook]");
+  if (copyBtn) {
+    const draft = weeklyState.overview?.drafts.find((d) => d.id === copyBtn.dataset.wkCopyOutlook);
+    if (!draft?.emailMarkdown) return;
+    try {
+      if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined" && draft.emailHtml) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/html": new Blob([draft.emailHtml], { type: "text/html" }),
+            "text/plain": new Blob([draft.emailMarkdown], { type: "text/plain" }),
+          }),
+        ]);
+      } else {
+        await navigator.clipboard.writeText(draft.emailMarkdown);
+      }
+      showToast("Copied Outlook-formatted weekly email to clipboard.");
+    } catch {
+      showToast("Clipboard permission denied — select and copy the preview text.");
+    }
+  }
+});
+
+let activeLibraryTab = "library";
+async function renderLibraryModal() {
+  document.querySelectorAll("[data-lib-tab]").forEach((t) => {
+    const on = t.dataset.libTab === activeLibraryTab;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", String(on));
+  });
+
+  if (activeLibraryTab === "library") {
+    const data = await api("/api/library/manifest");
+    const catSummary = Object.entries(data.byCategory || {})
+      .map(([k, v]) => `<span class="tag tag-subtle">${escapeHtml(k)}: ${v}</span>`)
+      .join(" ");
+    const rows = (data.projects || [])
+      .map((p) => {
+        const badgeCls = p.status === "up_to_date" ? "tag-ok" : p.status === "drift" ? "tag-warn" : "tag-subtle";
+        const label = p.status === "up_to_date" ? "Up to date" : p.status === "drift" ? `Drift (${p.driftedFiles.length})` : p.status.replace("_", " ");
+        return `
+          <div class="p2-row">
+            <div>
+              <strong>${escapeHtml(p.projectName)}</strong>
+              <span class="tag ${badgeCls}">${escapeHtml(label)}</span>
+              ${p.installedVersion ? `<span class="muted-label mono">v:${escapeHtml(p.installedVersion)}</span>` : ""}
+            </div>
+            <button type="button" class="btn btn-subtle btn-xs" data-lib-sync="${escapeHtml(p.projectId)}">Sync</button>
+          </div>
+        `;
+      })
+      .join("");
+    $("library-modal-body").innerHTML = `
+      <div class="p2-section">
+        <div class="modal-header">
+          <div>
+            <span class="telemetry-label">CANONICAL HUB CAPABILITY LIBRARY</span>
+            <div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              <span class="tag tag-brand mono">v:${escapeHtml(data.version)}</span>
+              <span class="muted-label">${data.assetCount} canonical files</span>
+              ${catSummary}
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs" data-lib-sync="__all__">Sync All Projects</button>
+        </div>
+      </div>
+      <div class="p2-section">
+        <span class="telemetry-label">CONNECTED PROJECTS</span>
+        ${rows || `<div class="muted-label">No enrolled projects.</div>`}
+      </div>
+    `;
+  } else {
+    const query = $("kb-search")?.value?.trim() || "";
+    const data = await api(`/api/knowledge${query ? `?q=${encodeURIComponent(query)}` : ""}`);
+    const noteCards = (data.notes || [])
+      .map((n) => `
+        <div class="note-card">
+          <div class="note-card-head">
+            <div>
+              <strong>${escapeHtml(n.title)}</strong>
+              <span class="tag ${n.scope === "global" ? "tag-brand" : "tag-subtle"}">${escapeHtml(n.scope === "global" ? "Global" : n.projectId)}</span>
+              ${(n.tags || []).map((t) => `<span class="tag tag-subtle">${escapeHtml(t)}</span>`).join(" ")}
+            </div>
+            <button type="button" class="btn btn-danger btn-xs" data-kb-del="${escapeHtml(n.id)}">Delete</button>
+          </div>
+          <div class="chat-msg-body">${escapeHtml(n.content)}</div>
+        </div>
+      `)
+      .join("");
+
+    $("library-modal-body").innerHTML = `
+      <div class="p2-section">
+        <span class="telemetry-label">ADD SHARED KNOWLEDGE NOTE</span>
+        <div class="form-row-2">
+          <select id="kb-scope" class="ide-select">
+            <option value="global">Global (all projects)</option>
+            ${state.projects.map((p) => `<option value="project:${escapeHtml(p.id)}">Project: ${escapeHtml(p.name)}</option>`).join("")}
+          </select>
+          <input id="kb-tags" class="ide-input" type="text" placeholder="Tags (comma-separated)">
+        </div>
+        <input id="kb-title" class="ide-input" type="text" placeholder="Note title (convention, architecture decision, gotcha)">
+        <textarea id="kb-content" class="chat-textarea" rows="2" placeholder="Concise durable knowledge for operators and coordinators..."></textarea>
+        <div style="display:flex;justify-content:flex-end">
+          <button type="button" class="btn btn-primary btn-xs" data-kb-save="1">Save Note</button>
+        </div>
+      </div>
+      <div class="p2-section">
+        <div class="modal-header">
+          <span class="telemetry-label">KNOWLEDGE NOTES (${(data.notes || []).length})</span>
+          <input id="kb-search" class="ide-input" type="search" value="${escapeHtml(query)}" placeholder="Filter notes..." style="max-width:220px">
+        </div>
+        ${noteCards || `<div class="muted-label">No knowledge notes yet.</div>`}
+      </div>
+    `;
+    $("kb-search")?.addEventListener("change", () => renderLibraryModal());
+  }
+}
+
+async function openLibraryModal(tab = "library") {
+  activeLibraryTab = tab;
+  try {
+    await renderLibraryModal();
+    $("modal-library").showModal();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+document.querySelectorAll("[data-lib-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    activeLibraryTab = btn.dataset.libTab;
+    renderLibraryModal().catch((err) => showToast(err.message));
+  });
+});
+
+$("library-modal-body").addEventListener("click", async (e) => {
+  const syncBtn = e.target.closest("[data-lib-sync]");
+  if (syncBtn) {
+    const pid = syncBtn.dataset.libSync === "__all__" ? null : syncBtn.dataset.libSync;
+    try {
+      const res = await api("/api/library/sync", { method: "POST", body: { projectId: pid } });
+      const okCount = (res.results || []).filter((r) => r.ok).length;
+      showToast(`Synced Capability Library to ${okCount} project(s).`);
+      await renderLibraryModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+  if (e.target.closest("[data-kb-save]")) {
+    const scopeRaw = $("kb-scope")?.value || "global";
+    const isGlobal = scopeRaw === "global";
+    const projectId = isGlobal ? null : scopeRaw.replace(/^project:/, "");
+    const title = $("kb-title")?.value.trim();
+    const content = $("kb-content")?.value.trim();
+    if (!title || !content) return showToast("Title and content are required.");
+    try {
+      await api("/api/knowledge", {
+        method: "POST",
+        body: { scope: isGlobal ? "global" : "project", projectId, title, content, tags: $("kb-tags")?.value || "" },
+      });
+      showToast("Knowledge note saved.");
+      await renderLibraryModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+    return;
+  }
+  const delBtn = e.target.closest("[data-kb-del]");
+  if (delBtn) {
+    try {
+      await api(`/api/knowledge/${encodeURIComponent(delBtn.dataset.kbDel)}`, { method: "DELETE" });
+      showToast("Knowledge note deleted.");
+      await renderLibraryModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+});
+
 // Topbar, Palette, Mobile tabs & Shortcuts
+$("btn-weekly").addEventListener("click", openWeeklyModal);
+$("btn-library").addEventListener("click", () => openLibraryModal("library"));
 $("btn-spend").addEventListener("click", () => { renderSpendModal(); $("modal-spend").showModal(); });
 $("btn-shortcuts").addEventListener("click", () => $("modal-shortcuts").showModal());
 $("btn-theme").addEventListener("click", () => {
@@ -1385,6 +2269,10 @@ function openPalette() {
   const items = [
     { label: "Switch to Hub Coordinator", run: () => refreshBootstrap("__hub__") },
     ...state.projects.map((p) => ({ label: `Open ${p.name} Coordinator`, run: () => refreshBootstrap(p.id) })),
+    { label: "File Bug, Feature, or Epic", hint: "I", run: () => openFileIssueModal() },
+    { label: "Weekly Updates & Monthly Narratives", hint: "W", run: openWeeklyModal },
+    { label: "Capability Library Sync", hint: "L", run: () => openLibraryModal("library") },
+    { label: "Shared Knowledge Base", run: () => openLibraryModal("knowledge") },
     { label: "Enroll or Re-open Project", hint: "P", run: openProjectModal },
     { label: "Spend & Per-Project Totals", hint: "S", run: () => { renderSpendModal(); $("modal-spend").showModal(); } },
     { label: "Fit Spline Graph", hint: "F", run: () => { state.pan = { x: 24, y: 20, scale: 1 }; renderTopology(); } },
@@ -1404,19 +2292,26 @@ $("btn-palette").addEventListener("click", openPalette);
 
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   const tag = document.activeElement?.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
   if (e.key === "?") { e.preventDefault(); $("modal-shortcuts").showModal(); }
   else if (e.key.toLowerCase() === "p") { e.preventDefault(); openProjectModal(); }
+  else if (e.key.toLowerCase() === "i") { e.preventDefault(); openFileIssueModal(); }
+  else if (e.key.toLowerCase() === "w") { e.preventDefault(); openWeeklyModal(); }
+  else if (e.key.toLowerCase() === "l") { e.preventDefault(); openLibraryModal("library"); }
   else if (e.key.toLowerCase() === "s") { e.preventDefault(); renderSpendModal(); $("modal-spend").showModal(); }
   else if (e.key.toLowerCase() === "c") { e.preventDefault(); $("chat-input").focus(); }
   else if (e.key.toLowerCase() === "f") { e.preventDefault(); fitGraphToViewport(); }
 });
 
-// 1-second lightweight ticker so "Running · 14s" updates live while workers are active
+// 1-second lightweight ticker so "Running · 14s" (Project View) and Coordinator "Working · 8s" update live
 setInterval(() => {
-  if (state.lanes.some((l) => l.status === "running")) {
+  if (state.activeProjectId !== "__hub__" && state.lanes.some((l) => l.status === "running")) {
     renderTopology();
+  }
+  if (state.chatPending) {
+    renderChatWorkingBar();
   }
 }, 1000);
 

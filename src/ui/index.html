@@ -27,6 +27,16 @@
     </div>
 
     <div class="topbar-right">
+      <button id="btn-weekly" class="btn btn-ghost btn-compact" type="button" title="Weekly Updates & Monthly Narratives (W)">
+        <span>Weekly</span>
+        <kbd class="kbd">W</kbd>
+      </button>
+
+      <button id="btn-library" class="btn btn-ghost btn-compact" type="button" title="Capability Library & Shared Knowledge (L)">
+        <span>Library</span>
+        <kbd class="kbd">L</kbd>
+      </button>
+
       <button id="btn-spend" class="btn btn-ghost btn-compact" type="button" title="Spend & Model Routing (S)">
         <span class="muted-label">MTD</span>
         <strong id="spend-mtd-value">$0.00</strong>
@@ -72,6 +82,9 @@
           </button>
         </div>
 
+        <!-- Window-locked Empty Canvas Hint (waits for lane dehydration to finish before fading in) -->
+        <div id="canvas-empty-hint" class="canvas-empty-hint" aria-live="polite"></div>
+
         <!-- Subtle Pipeline Legend (shown only in Project View to delineate 1/5..5/5 steps) -->
         <div id="pipeline-legend" class="pipeline-legend" hidden>
           <span class="muted-label">Issue steps (1–5):</span>
@@ -90,14 +103,18 @@
       </div>
 
       <!-- 2B Collapsible FIFO Needs-You & Cross-Project Action Dock (smoothly hydrates/dehydrates) -->
-      <section id="action-dock" class="action-dock dock-empty" aria-label="Needs-You action queue">
+      <section id="action-dock" class="action-dock dock-empty" tabindex="0" aria-label="Needs-You action queue">
         <div class="action-dock-header">
           <div class="action-dock-title">
             <span class="dot dot-teal" aria-hidden="true"></span>
             <span class="pane-title">NEEDS YOU &amp; QUEUE</span>
             <span id="dock-count" class="tag tag-teal">0</span>
           </div>
-          <button id="btn-toggle-dock" type="button" class="btn-text">Collapse ▾</button>
+          <div style="display:flex;align-items:center;gap:6px">
+            <button id="btn-dock-prev" type="button" class="btn btn-subtle btn-xs" aria-label="Scroll queue left" title="Scroll left">‹</button>
+            <button id="btn-dock-next" type="button" class="btn btn-subtle btn-xs" aria-label="Scroll queue right" title="Scroll right">›</button>
+            <button id="btn-toggle-dock" type="button" class="btn-text">Collapse ▾</button>
+          </div>
         </div>
         <div id="dock-track" class="action-dock-track"></div>
       </section>
@@ -141,6 +158,11 @@
       </div>
 
       <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+      <div id="chat-working-bar" class="chat-working-bar" hidden aria-live="polite">
+        <span class="working-orb" aria-hidden="true"></span>
+        <span id="chat-working-text" class="working-shimmer">Working…</span>
+      </div>
 
       <form id="chat-form" class="chat-form">
         <div class="quick-chips" aria-label="Quick coordinator prompts">
@@ -222,9 +244,10 @@
       <div class="telemetry-label">WORKTREE DIFF</div>
       <pre id="diff-content" class="code-block"></pre>
       <div class="modal-footer">
+        <button id="btn-diff-resume" type="button" class="btn btn-primary btn-compact">Resume Worker</button>
         <button id="btn-diff-stop" type="button" class="btn btn-subtle btn-compact">Stop Worker</button>
         <button id="btn-diff-discard" type="button" class="btn btn-danger btn-compact">Discard Lane</button>
-        <button type="button" class="btn btn-primary btn-compact" data-close-modal>Close</button>
+        <button type="button" class="btn btn-ghost btn-compact" data-close-modal>Close</button>
       </div>
     </div>
   </dialog>
@@ -290,6 +313,9 @@
       </div>
       <dl class="shortcuts-grid">
         <dt><kbd class="kbd">P</kbd></dt><dd>Enroll or re-open a project</dd>
+        <dt><kbd class="kbd">I</kbd></dt><dd>File a manual bug, feature, or epic</dd>
+        <dt><kbd class="kbd">W</kbd></dt><dd>Open Weekly Updates &amp; Monthly Narratives</dd>
+        <dt><kbd class="kbd">L</kbd></dt><dd>Open Capability Library &amp; Knowledge Base</dd>
         <dt><kbd class="kbd">S</kbd></dt><dd>Open Spend, Per-Project Totals &amp; Routing</dd>
         <dt><kbd class="kbd">C</kbd></dt><dd>Focus Coordinator Chat</dd>
         <dt><kbd class="kbd">F</kbd></dt><dd>Fit spline graph to viewport</dd>
@@ -298,6 +324,93 @@
       </dl>
       <div class="modal-footer">
         <button type="button" class="btn btn-primary btn-compact" data-close-modal>Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Phase 2: One-Click Manual Bug / Feature / Epic Filing Modal -->
+  <dialog id="modal-file-issue" class="modal" aria-labelledby="file-issue-title">
+    <form id="form-file-issue" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3 id="file-issue-title">File Bug, Feature, or Epic</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div class="form-grid">
+        <label class="field">
+          <span>Project</span>
+          <select id="issue-project-id" class="ide-select" required></select>
+        </label>
+        <div class="form-row-2">
+          <label class="field">
+            <span>Type</span>
+            <select id="issue-type" class="ide-select">
+              <option value="bug">Bug (P0/P1 only)</option>
+              <option value="feature" selected>Feature</option>
+              <option value="epic">Epic</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Priority</span>
+            <select id="issue-priority" class="ide-select">
+              <option value="P0">P0 — Critical</option>
+              <option value="P1" selected>P1 — High</option>
+              <option value="P2">P2 — Normal</option>
+              <option value="P3">P3 — Low</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>Title</span>
+          <input id="issue-title" class="ide-input" type="text" placeholder="Concise user-visible outcome or defect" required>
+        </label>
+        <label class="field">
+          <span>Lane tag (optional)</span>
+          <input id="issue-lane" class="ide-input" type="text" placeholder="e.g. ui, runner, core">
+        </label>
+        <label class="field">
+          <span>Details / acceptance criteria</span>
+          <textarea id="issue-body" class="chat-textarea" rows="3" placeholder="Repro steps, expected behavior, or scope..."></textarea>
+        </label>
+        <label class="checkbox-row">
+          <input id="issue-start-worker" type="checkbox">
+          <span>Immediately dispatch isolated worktree worker</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost btn-compact" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary btn-compact">File Issue</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Phase 2: Native Weekly Updates (5 -> 3 Stoplight + Outlook Copy + Monthly Narratives) -->
+  <dialog id="modal-weekly" class="modal modal-wide" aria-labelledby="weekly-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="weekly-modal-title">Weekly Updates &amp; Monthly Narratives</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div id="weekly-modal-body" class="phase2-modal-body"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary btn-compact" data-close-modal>Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Phase 2: Central Capability Library & Shared Knowledge Base -->
+  <dialog id="modal-library" class="modal modal-wide" aria-labelledby="library-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="library-modal-title">Capability Library &amp; Shared Knowledge</h3>
+        <button type="button" class="btn btn-icon btn-compact" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <div class="modal-tabs" role="tablist">
+        <button type="button" class="acct-tab active" data-lib-tab="library" role="tab" aria-selected="true">Capability Library</button>
+        <button type="button" class="acct-tab" data-lib-tab="knowledge" role="tab" aria-selected="false">Shared Knowledge Base</button>
+      </div>
+      <div id="library-modal-body" class="phase2-modal-body"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary btn-compact" data-close-modal>Close</button>
       </div>
     </div>
   </dialog>

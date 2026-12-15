@@ -5,6 +5,13 @@ import { fileURLToPath } from "node:url";
 import { createSecurityBoundary } from "./security.mjs";
 import { buildSpendSummary } from "./spend.mjs";
 import { VALID_STAGES } from "./store.mjs";
+import { buildLibraryManifest, inspectProjectLibraryStatus, syncLibraryToProject } from "./capability-library.mjs";
+import {
+  approveAndComposeWeeklyEmail,
+  getEligibleWeeklyProjects,
+  prepareWeeklyDraft,
+  selectWeeklyCandidates,
+} from "./weekly-updates.mjs";
 
 const UI_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "ui");
 const FLUENT_ICONS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "node_modules", "@fluentui", "svg-icons", "icons");
@@ -152,6 +159,47 @@ export function createHubServer({ store, registry, runner, issueService = null, 
         turns24h: store.countRecentTurns(since24h),
         machines: store.listMachines(),
         previews: previewManager ? previewManager.statusAll() : {},
+        issueClaims: store.listIssueClaims(null, { activeOnly: true }),
+      });
+    }
+
+    // --- Phase 2: Read-only Capability Library, Weekly Updates, and Shared Knowledge routes ---
+    if (method === "GET" && path === "/api/library/manifest") {
+      const manifest = buildLibraryManifest();
+      const projects = store.listProjects({ includeArchived: false });
+      const projectStatus = projects.map((p) => inspectProjectLibraryStatus(p, manifest));
+      return sendJson(res, 200, {
+        version: manifest.version,
+        assetCount: manifest.assetCount,
+        byCategory: manifest.byCategory,
+        assets: manifest.assets,
+        projects: projectStatus,
+      });
+    }
+
+    if (method === "GET" && path === "/api/weekly/overview") {
+      const projects = store.listProjects({ includeArchived: false });
+      const eligible = getEligibleWeeklyProjects(projects);
+      return sendJson(res, 200, {
+        projects: projects.map((p) => ({
+          id: p.id,
+          name: p.name,
+          category: p.category,
+          includeInWeekly: p.includeInWeekly,
+          lockedExcluded: p.category === "personal",
+        })),
+        eligibleProjectIds: eligible.map((p) => p.id),
+        events: store.listStatusEvents({ limit: 80 }),
+        drafts: store.listWeeklyDrafts(12),
+      });
+    }
+
+    if (method === "GET" && path === "/api/knowledge") {
+      const scope = url.searchParams.get("scope") || null;
+      const projectId = url.searchParams.get("projectId") || null;
+      const query = url.searchParams.get("q") || null;
+      return sendJson(res, 200, {
+        notes: store.listKnowledgeNotes({ scope, projectId, query }),
       });
     }
 
@@ -292,6 +340,68 @@ export function createHubServer({ store, registry, runner, issueService = null, 
         return sendJson(res, 200, result);
       }
 
+      const stopAllMatch = method === "POST" && path.match(/^\/api\/projects\/([^/]+)\/lanes\/stop-all$/);
+      if (stopAllMatch) {
+        const projectId = decodeURIComponent(stopAllMatch[1]);
+        const targets = store
+          .listLanes(projectId === "__hub__" ? null : projectId)
+          .filter((l) => l.stage !== "done" && (l.status === "running" || l.status === "paused"));
+        const stopped = [];
+        for (const l of targets) {
+          stopped.push(await runner.stopLane(l.id));
+        }
+        return sendJson(res, 200, { count: stopped.length, stopped });
+      }
+
+      async function buildResumePrompt(lane) {
+        const project = store.getProject(lane.projectId);
+        let issueSection = "";
+        if (lane.issueNumber && project && issueService) {
+          const issue = await issueService.getIssue(project.repo, lane.issueNumber).catch(() => null);
+          if (issue && !issue.error) {
+            issueSection = [
+              `GitHub Issue #${issue.number}: ${issue.title}`,
+              issue.body ? `\nIssue Body:\n${issue.body.slice(0, 4000)}` : "",
+            ].join("\n");
+          }
+        }
+        if (!issueSection) {
+          const firstStart = store.listLaneEvents(lane.id, 30).find((e) => e.kind === "turn.started");
+          issueSection = firstStart?.summary
+            ? `Task: ${lane.title}\nOriginal prompt: ${firstStart.summary}`
+            : `Task: ${lane.title}`;
+        }
+        return [
+          issueSection,
+          "\nResume implementation in this isolated Git worktree. Inspect `git status --short` first; if the worktree has no changes yet, implement the full issue from scratch, add/run focused tests (`node --test`), and summarize.",
+        ].join("\n");
+      }
+
+      const resumeOneMatch = method === "POST" && path.match(/^\/api\/lanes\/([^/]+)\/resume$/);
+      if (resumeOneMatch) {
+        const laneId = decodeURIComponent(resumeOneMatch[1]);
+        const lane = store.getLane(laneId);
+        if (!lane) return sendError(res, 404, "Lane not found.");
+        const prompt = await buildResumePrompt(lane);
+        const { lane: running } = runner.startLaneTurn(lane.id, { prompt });
+        return sendJson(res, 202, running);
+      }
+
+      const resumeAllMatch = method === "POST" && path.match(/^\/api\/projects\/([^/]+)\/lanes\/resume-all$/);
+      if (resumeAllMatch) {
+        const projectId = decodeURIComponent(resumeAllMatch[1]);
+        const targets = store
+          .listLanes(projectId === "__hub__" ? null : projectId)
+          .filter((l) => l.stage !== "done" && l.worktreePath && !l.contextStopped && (l.status === "stopped" || l.status === "idle"));
+        const resumed = [];
+        for (const l of targets) {
+          const prompt = await buildResumePrompt(l);
+          const { lane } = runner.startLaneTurn(l.id, { prompt });
+          resumed.push(lane);
+        }
+        return sendJson(res, 200, { count: resumed.length, resumed });
+      }
+
       const discardMatch = method === "POST" && path.match(/^\/api\/lanes\/([^/]+)\/discard$/);
       if (discardMatch) {
         const laneId = decodeURIComponent(discardMatch[1]);
@@ -340,8 +450,229 @@ export function createHubServer({ store, registry, runner, issueService = null, 
         const resolved = runner.decideApproval(approvalId, {
           status: body.status,
           decisionNote: body.decisionNote || null,
+          allowUrlHost: body.allowUrlHost || null,
         });
         return sendJson(res, 200, resolved);
+      }
+
+      // --- Phase 2: Manual Bug/Feature/Epic Filing, Triage & Claims ---
+      const fileIssueMatch = method === "POST" && path.match(/^\/api\/projects\/([^/]+)\/issues$/);
+      if (fileIssueMatch) {
+        const project = store.getProject(decodeURIComponent(fileIssueMatch[1]));
+        if (!project) return sendError(res, 404, "Project not found.");
+        if (!issueService) return sendError(res, 501, "GitHub issue service is not configured.");
+        const body = await security.readJsonBody(req);
+        const created = await issueService.createIssue(project.repo, {
+          title: body.title,
+          body: body.body || "",
+          type: body.type || "feature",
+          priority: body.priority || null,
+          lane: body.lane || null,
+          labels: Array.isArray(body.labels) ? body.labels : [],
+        });
+        let claim = null;
+        let spawnedLane = null;
+        if (created.number) {
+          claim = store.claimIssue({
+            projectId: project.id,
+            issueNumber: created.number,
+            claimant: body.startWorker ? "worker" : "operator",
+            issueType: created.type,
+            priority: created.priority,
+            laneTag: created.lane,
+          });
+          if (body.startWorker) {
+            spawnedLane = await runner.createLane({
+              projectId: project.id,
+              title: created.title,
+              issueNumber: created.number,
+              role: created.type === "bug" ? "implementation" : "implementation",
+              createWorktree: body.createWorktree !== false,
+            });
+            runner.startLaneTurn(spawnedLane.id, {
+              prompt: [
+                `GitHub Issue #${created.number} (${created.type}, ${created.priority}): ${created.title}`,
+                body.body ? `\nDetails:\n${String(body.body).trim()}` : "",
+                "\nImplement the fix/feature in this isolated worktree, verify with tests, and summarize.",
+              ].join("\n"),
+            });
+          }
+        }
+        emitSse({ type: "project.updated", payload: project, timestamp: new Date().toISOString() });
+        return sendJson(res, 201, { issue: created, claim, lane: spawnedLane });
+      }
+
+      const triageIssueMatch = method === "POST" && path.match(/^\/api\/projects\/([^/]+)\/issues\/(\d+)\/triage$/);
+      if (triageIssueMatch) {
+        const project = store.getProject(decodeURIComponent(triageIssueMatch[1]));
+        if (!project) return sendError(res, 404, "Project not found.");
+        if (!issueService) return sendError(res, 501, "GitHub issue service is not configured.");
+        const issueNumber = Number(triageIssueMatch[2]);
+        const body = await security.readJsonBody(req);
+        const triaged = await issueService.triageIssue(project.repo, issueNumber, {
+          type: body.type || "feature",
+          priority: body.priority || null,
+          lane: body.lane || null,
+          comment: body.comment || "",
+        });
+        const claim = store.claimIssue({
+          projectId: project.id,
+          issueNumber,
+          claimant: body.claimant || "triaged",
+          issueType: triaged.type,
+          priority: triaged.priority,
+          laneTag: triaged.lane,
+        });
+        emitSse({ type: "issue.claimed", payload: claim, timestamp: new Date().toISOString() });
+        return sendJson(res, 200, { triaged, claim });
+      }
+
+      const claimIssueMatch = method === "POST" && path.match(/^\/api\/projects\/([^/]+)\/issues\/(\d+)\/claim$/);
+      if (claimIssueMatch) {
+        const project = store.getProject(decodeURIComponent(claimIssueMatch[1]));
+        if (!project) return sendError(res, 404, "Project not found.");
+        const issueNumber = Number(claimIssueMatch[2]);
+        const body = await security.readJsonBody(req);
+        if (body.release) {
+          const released = store.releaseIssueClaim({ projectId: project.id, issueNumber });
+          emitSse({ type: "issue.claimed", payload: released, timestamp: new Date().toISOString() });
+          return sendJson(res, 200, released);
+        }
+        const claim = store.claimIssue({
+          projectId: project.id,
+          issueNumber,
+          laneId: body.laneId || null,
+          claimant: body.claimant || "operator",
+          issueType: body.type || "feature",
+          priority: body.priority || "P2",
+          laneTag: body.lane || null,
+        });
+        emitSse({ type: "issue.claimed", payload: claim, timestamp: new Date().toISOString() });
+        return sendJson(res, 200, claim);
+      }
+
+      // --- Phase 2: Capability Library Sync ---
+      if (method === "POST" && path === "/api/library/sync") {
+        const body = await security.readJsonBody(req);
+        const targets = body.projectId
+          ? [store.getProject(body.projectId)].filter(Boolean)
+          : store.listProjects({ includeArchived: false });
+        if (body.projectId && targets.length === 0) {
+          return sendError(res, 404, "Project not found.");
+        }
+        const results = [];
+        for (const proj of targets) {
+          try {
+            const resSync = syncLibraryToProject(proj, { dryRun: Boolean(body.dryRun) });
+            if (!body.dryRun) {
+              store.recordLibrarySync({
+                projectId: proj.id,
+                version: resSync.version,
+                syncedFiles: resSync.totalFiles,
+                status: "up_to_date",
+                syncedAt: resSync.syncedAt,
+              });
+            }
+            results.push({ ok: true, ...resSync });
+          } catch (err) {
+            results.push({ ok: false, projectId: proj.id, projectName: proj.name, error: err.message });
+          }
+        }
+        emitSse({ type: "library.synced", payload: { results }, timestamp: new Date().toISOString() });
+        return sendJson(res, 200, { results });
+      }
+
+      // --- Phase 2: Weekly Updates (1-click toggle, idempotent events, 5->3 Stoplight flow) ---
+      const weeklyToggleMatch = method === "POST" && path.match(/^\/api\/projects\/([^/]+)\/weekly-inclusion$/);
+      if (weeklyToggleMatch) {
+        const projectId = decodeURIComponent(weeklyToggleMatch[1]);
+        const body = await security.readJsonBody(req);
+        const updated = store.setProjectWeeklyInclusion(projectId, Boolean(body.includeInWeekly));
+        if (!updated) return sendError(res, 404, "Project not found.");
+        emitSse({ type: "project.updated", payload: updated, timestamp: new Date().toISOString() });
+        return sendJson(res, 200, updated);
+      }
+
+      if (method === "POST" && path === "/api/weekly/events") {
+        const body = await security.readJsonBody(req);
+        if (!body.projectId || !body.headline) {
+          return sendError(res, 400, "Status event requires projectId and headline.");
+        }
+        if (!store.getProject(body.projectId)) return sendError(res, 404, "Project not found.");
+        const recorded = store.recordStatusEvent({
+          idempotencyKey: body.idempotencyKey || undefined,
+          projectId: body.projectId,
+          laneId: body.laneId || null,
+          issueNumber: body.issueNumber ? Number(body.issueNumber) : null,
+          eventDate: body.eventDate || undefined,
+          stoplight: body.stoplight || "green",
+          headline: String(body.headline).trim(),
+          outcome: String(body.outcome || body.headline).trim(),
+          stageLabel: body.stageLabel || "shipped",
+        });
+        return sendJson(res, recorded.deduplicated ? 200 : 201, recorded);
+      }
+
+      if (method === "POST" && path === "/api/weekly/drafts/prepare") {
+        const body = await security.readJsonBody(req);
+        const draft = prepareWeeklyDraft(store, {
+          startDate: body.startDate || null,
+          endDate: body.endDate || null,
+          signoffMode: body.signoffMode || "weekend",
+          introLine: body.introLine || null,
+        });
+        return sendJson(res, 201, draft);
+      }
+
+      const weeklySelectMatch = method === "POST" && path.match(/^\/api\/weekly\/drafts\/([^/]+)\/select$/);
+      if (weeklySelectMatch) {
+        const draftId = decodeURIComponent(weeklySelectMatch[1]);
+        const body = await security.readJsonBody(req);
+        const updated = selectWeeklyCandidates(store, draftId, {
+          selectedIndices: Array.isArray(body.selectedIndices) ? body.selectedIndices : [],
+          wordingEdits: body.wordingEdits || {},
+          introLine: body.introLine || null,
+          signoffMode: body.signoffMode || null,
+        });
+        return sendJson(res, 200, updated);
+      }
+
+      const weeklyApproveMatch = method === "POST" && path.match(/^\/api\/weekly\/drafts\/([^/]+)\/approve$/);
+      if (weeklyApproveMatch) {
+        const draftId = decodeURIComponent(weeklyApproveMatch[1]);
+        const body = await security.readJsonBody(req);
+        const composed = approveAndComposeWeeklyEmail(store, draftId, {
+          introLine: body.introLine || null,
+          signoffMode: body.signoffMode || null,
+        });
+        return sendJson(res, 200, composed);
+      }
+
+      // --- Phase 2: Shared Knowledge Base ---
+      if (method === "POST" && path === "/api/knowledge") {
+        const body = await security.readJsonBody(req);
+        if (!body.title || !body.content) {
+          return sendError(res, 400, "Knowledge note requires title and content.");
+        }
+        const note = store.upsertKnowledgeNote({
+          id: body.id || null,
+          scope: body.scope === "global" ? "global" : "project",
+          projectId: body.projectId || null,
+          title: String(body.title).trim(),
+          tags: body.tags || [],
+          content: String(body.content).trim(),
+          author: body.author || "operator",
+        });
+        emitSse({ type: "knowledge.updated", payload: note, timestamp: new Date().toISOString() });
+        return sendJson(res, 200, note);
+      }
+
+      const deleteKnowledgeMatch = method === "DELETE" && path.match(/^\/api\/knowledge\/([^/]+)$/);
+      if (deleteKnowledgeMatch) {
+        const noteId = decodeURIComponent(deleteKnowledgeMatch[1]);
+        const removed = store.deleteKnowledgeNote(noteId);
+        emitSse({ type: "knowledge.updated", payload: removed, timestamp: new Date().toISOString() });
+        return sendJson(res, 200, removed);
       }
 
       return sendError(res, 404, "Endpoint not found.");

@@ -1,8 +1,48 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { buildHandoffNote, evaluateContextReading, verifyHandoffAck } from "../hub/context-guard.mjs";
 import { commitAndMergeWorktree, createLaneWorktree, getWorktreeDiff, isGitRepo, removeLaneWorktree } from "./worktree.mjs";
+
+function resolveInsideRepo(repoRoot, relPath = ".") {
+  if (!repoRoot || !existsSync(repoRoot)) {
+    throw new Error("Project local checkout path does not exist.");
+  }
+  const absRoot = resolve(repoRoot);
+  const candidate = resolve(absRoot, String(relPath || "."));
+  const rel = relative(absRoot, candidate);
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error("Path must stay inside the project repository.");
+  }
+  return { absRoot, absTarget: candidate };
+}
+
+function walkRepoFiles(rootDir, targetDir, { maxFiles = 200 } = {}) {
+  const results = [];
+  const skip = new Set([".git", "node_modules", ".local-preview", "dist", "build"]);
+  function visit(dir) {
+    if (results.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break;
+      if (skip.has(entry.name)) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        visit(full);
+      } else if (entry.isFile()) {
+        results.push(relative(rootDir, full).replaceAll("\\", "/"));
+      }
+    }
+  }
+  visit(targetDir);
+  return results;
+}
 
 /**
  * Local Machine Runner: manages isolated Git worktree lanes, central permission prompts,
@@ -20,6 +60,29 @@ export function createLocalRunner({
   emit = () => {},
 }) {
   const pendingApprovalWaiters = new Map();
+  const allowedUrlHosts = new Set();
+
+  function normalizeHost(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const s = raw.trim().toLowerCase();
+    try {
+      const u = new URL(s.includes("://") ? s : `https://${s}`);
+      return u.hostname.replace(/^www\./, "");
+    } catch {
+      return s.replace(/^www\./, "") || null;
+    }
+  }
+
+  function extractHostFromApproval(apr) {
+    const raw = String(apr?.commandPreview || "");
+    const m = raw.match(/https?:\/\/[^\s"'<>]+/i);
+    return m ? normalizeHost(m[0]) : null;
+  }
+
+  function isUrlHostAllowed(host) {
+    const norm = normalizeHost(host);
+    return Boolean(norm && allowedUrlHosts.has(norm));
+  }
 
   store.upsertMachine({
     id: machineId,
@@ -102,6 +165,15 @@ export function createLocalRunner({
         ? `Created lane in isolated worktree ${branch} (${resolved.model.id}).`
         : `Created lane (${resolved.model.id}; worktree deferred until repo path is a Git checkout).`,
     });
+    if (issueNumber) {
+      const claim = store.claimIssue({
+        projectId,
+        issueNumber,
+        laneId: lane.id,
+        claimant: resolved.model.id,
+      });
+      broadcast("issue.claimed", claim);
+    }
     broadcast("lane.updated", lane);
     return lane;
   }
@@ -132,10 +204,15 @@ export function createLocalRunner({
     });
   }
 
-  function decideApproval(approvalId, { status, decisionNote = null }) {
+  function decideApproval(approvalId, { status, decisionNote = null, allowUrlHost = null }) {
     const existing = store.getApproval(approvalId);
     if (!existing) throw new Error(`Unknown approval "${approvalId}".`);
     if (existing.status !== "pending") return existing;
+
+    const approvedHost = status === "approved" && allowUrlHost ? normalizeHost(allowUrlHost) : null;
+    if (approvedHost) {
+      allowedUrlHosts.add(approvedHost);
+    }
 
     const resolved = store.resolveApproval(approvalId, { status, decisionNote });
     broadcast("approval.resolved", resolved);
@@ -144,8 +221,8 @@ export function createLocalRunner({
       store.addLaneEvent({
         laneId: resolved.laneId,
         kind: "approval.resolved",
-        summary: `Human ${status}: ${resolved.title}`,
-        detail: { approvalId: resolved.id, decisionNote },
+        summary: `Human ${status}${approvedHost ? ` (allow host ${approvedHost})` : ""}: ${resolved.title}`,
+        detail: { approvalId: resolved.id, decisionNote, allowUrlHost: approvedHost },
       });
       const lane = store.getLane(resolved.laneId);
       if (lane && lane.status === "paused" && !lane.contextStopped) {
@@ -160,6 +237,19 @@ export function createLocalRunner({
       pendingApprovalWaiters.delete(approvalId);
       waiter(resolved);
     }
+
+    // Also auto-approve any other currently pending URL requests matching the newly allowed base host.
+    if (approvedHost) {
+      for (const other of store.listApprovals({ status: "pending" })) {
+        if (other.id !== approvalId && other.kind === "permission" && extractHostFromApproval(other) === approvedHost) {
+          decideApproval(other.id, {
+            status: "approved",
+            decisionNote: `Auto-approved via base host ${approvedHost}`,
+          });
+        }
+      }
+    }
+
     return resolved;
   }
 
@@ -254,9 +344,16 @@ export function createLocalRunner({
     store.addLaneEvent({ laneId: lane.id, kind: "turn.started", summary: prompt.slice(0, 160) });
     broadcast("lane.updated", running);
 
-    const handoffGuidance = lane.handoffBody
-      ? `Resuming in fresh session ${lane.sessionId} after acknowledging handoff digest ${lane.handoffDigest}:\n\n${lane.handoffBody}`
-      : "";
+    const shellRule =
+      "Shell discipline: run ONE standalone command per shell call—never chain or pipe commands with ';', '&&', '||', or '|', and never run inline 'node -e' or 'python -c' evals. Verify via standalone 'node --test', 'npm test', 'npm run build', 'git status --short', or repo-local 'scripts/*.mjs'.";
+    const handoffGuidance = [
+      shellRule,
+      lane.handoffBody
+        ? `Resuming in fresh session ${lane.sessionId} after acknowledging handoff digest ${lane.handoffDigest}:\n\n${lane.handoffBody}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
     const turnPromise = (async () => {
       try {
@@ -271,6 +368,10 @@ export function createLocalRunner({
           onEvent: (evt) => {
             if (evt.type === "output") {
               broadcast("lane.output", { laneId: lane.id, text: evt.text });
+              broadcast("lane.activity", { laneId: lane.id, text: "Writing response…" });
+            } else if (evt.type === "tool") {
+              const label = evt.phase === "start" ? `Running ${evt.toolName}…` : `Finished ${evt.toolName}`;
+              broadcast("lane.activity", { laneId: lane.id, text: label });
             } else if (evt.type === "context" && evt.hostContext) {
               const latest = store.getLane(lane.id);
               if (latest && !latest.contextStopped) {
@@ -360,7 +461,15 @@ export function createLocalRunner({
     // 1. After a Build turn finishes with a real non-empty diff -> automatically start cross-family Review.
     if (lane.stage === "build" || lane.stage === "coding") {
       const diff = await getWorktreeDiff(lane.worktreePath).catch(() => ({ changedFiles: [], diff: "" }));
-      if (!diff.changedFiles.length) return;
+      if (!diff.changedFiles.length) {
+        store.addLaneEvent({
+          laneId: lane.id,
+          kind: "lane.no_changes",
+          summary: "Build turn finished with 0 changed files — open Diff to read the worker's note or click Resume.",
+        });
+        broadcast("lane.updated", store.getLane(lane.id));
+        return;
+      }
       const reviewRes = transitionLaneStage(lane.id, { action: "send_to_review" });
       if (reviewRes.reviewer) {
         const reviewPrompt = [
@@ -494,6 +603,17 @@ export function createLocalRunner({
       issueClosed = Boolean(closedRes?.closed);
     }
     const shipped = store.updateLane(lane.id, { stage: "done", status: "idle", worktreePath: null });
+    store.releaseIssueClaim({ laneId: lane.id });
+    store.recordStatusEvent({
+      idempotencyKey: `lane:${lane.id}:shipped`,
+      projectId: lane.projectId,
+      laneId: lane.id,
+      issueNumber: lane.issueNumber,
+      stoplight: "green",
+      headline: lane.title,
+      outcome: lane.title,
+      stageLabel: "shipped",
+    });
     store.addLaneEvent({
       laneId: lane.id,
       kind: "lane.shipped",
@@ -629,6 +749,7 @@ export function createLocalRunner({
     if (project?.localPath && lane.worktreePath) {
       await removeLaneWorktree({ repoPath: project.localPath, worktreePath: lane.worktreePath }).catch(() => {});
     }
+    store.releaseIssueClaim({ laneId: lane.id });
     store.deleteLane(lane.id);
     broadcast("lane.updated", { id: lane.id, deleted: true });
     return { id: lane.id, discarded: true };
@@ -707,7 +828,206 @@ export function createLocalRunner({
     return { project: null, stopResult };
   }
 
-  function buildProjectCoordinatorTools(project) {
+  function buildRepoReadTools(project) {
+    return [
+      {
+        name: "hub_list_repo_files",
+        description: "List repository files (read-only, skips .git and node_modules) to locate design docs, READMEs, or source files in this project.",
+        parameters: {
+          type: "object",
+          properties: {
+            subdir: { type: "string", description: "Optional repo-relative subdirectory (e.g. 'docs')" },
+          },
+        },
+        handler: async (args) => {
+          try {
+            const { absRoot, absTarget } = resolveInsideRepo(project.localPath, args?.subdir || ".");
+            if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
+              return { files: [], error: `Directory not found: ${args?.subdir || "."}` };
+            }
+            const files = walkRepoFiles(absRoot, absTarget, { maxFiles: 250 });
+            return { repoRoot: project.name, subdir: args?.subdir || ".", count: files.length, files };
+          } catch (err) {
+            return { files: [], error: err.message };
+          }
+        },
+      },
+      {
+        name: "hub_read_repo_file",
+        description: "Read a UTF-8 text file (such as a design doc, README, or config) inside this project repository (read-only, bounded to 32 KiB per call with startLine pagination).",
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Repo-relative file path (e.g. 'docs/design.md' or 'README.md')" },
+            startLine: { type: "number", description: "Optional 1-based start line (default 1)" },
+            maxLines: { type: "number", description: "Optional max lines to return (default 300, max 600)" },
+          },
+          required: ["path"],
+        },
+        handler: async (args) => {
+          try {
+            const { absRoot, absTarget } = resolveInsideRepo(project.localPath, args?.path);
+            if (!existsSync(absTarget) || !statSync(absTarget).isFile()) {
+              return { error: `File not found: ${args?.path}` };
+            }
+            const raw = readFileSync(absTarget, "utf8");
+            const lines = raw.split(/\r?\n/);
+            const start = Math.max(1, Number(args?.startLine) || 1);
+            const limit = Math.min(600, Math.max(1, Number(args?.maxLines) || 300));
+            const slice = lines.slice(start - 1, start - 1 + limit).join("\n").slice(0, 32768);
+            return {
+              path: relative(absRoot, absTarget).replaceAll("\\", "/"),
+              startLine: start,
+              endLine: Math.min(lines.length, start - 1 + limit),
+              totalLines: lines.length,
+              truncated: start - 1 + limit < lines.length || slice.length >= 32768,
+              content: slice,
+            };
+          } catch (err) {
+            return { error: err.message };
+          }
+        },
+      },
+      {
+        name: "hub_search_repo",
+        description: "Search across repository text files (grep) for a keyword or regex pattern and return matching file:line snippets without reading whole files.",
+        parameters: {
+          type: "object",
+          properties: {
+            pattern: { type: "string", description: "Text or regular expression pattern to search for" },
+            subdir: { type: "string", description: "Optional repo-relative subdirectory (e.g. 'docs' or 'src')" },
+            caseSensitive: { type: "boolean", description: "Case-sensitive search (default false)" },
+            maxMatches: { type: "number", description: "Max matching lines to return (default 50, max 100)" },
+          },
+          required: ["pattern"],
+        },
+        handler: async (args) => {
+          try {
+            const { absRoot, absTarget } = resolveInsideRepo(project.localPath, args?.subdir || ".");
+            if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
+              return { matches: [], error: `Directory not found: ${args?.subdir || "."}` };
+            }
+            let regex;
+            try {
+              regex = new RegExp(String(args.pattern), args.caseSensitive ? "" : "i");
+            } catch {
+              const escaped = String(args.pattern).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              regex = new RegExp(escaped, args.caseSensitive ? "" : "i");
+            }
+            const cap = Math.min(100, Math.max(1, Number(args?.maxMatches) || 50));
+            const files = walkRepoFiles(absRoot, absTarget, { maxFiles: 300 });
+            const matches = [];
+            for (const rel of files) {
+              if (matches.length >= cap) break;
+              const full = join(absRoot, rel);
+              try {
+                const st = statSync(full);
+                if (st.size > 512 * 1024) continue;
+                const text = readFileSync(full, "utf8");
+                if (text.includes("\0")) continue; // skip binary files
+                const lines = text.split(/\r?\n/);
+                for (let i = 0; i < lines.length && matches.length < cap; i++) {
+                  if (regex.test(lines[i])) {
+                    matches.push({ path: rel, line: i + 1, text: lines[i].trim().slice(0, 220) });
+                  }
+                }
+              } catch {
+                // ignore unreadable files
+              }
+            }
+            return { pattern: args.pattern, subdir: args?.subdir || ".", count: matches.length, truncated: matches.length >= cap, matches };
+          } catch (err) {
+            return { matches: [], error: err.message };
+          }
+        },
+      },
+    ];
+  }
+
+  async function runDelegatedResearch(project, { title, prompt }) {
+    const resolved = registry.resolveRoleModel("routine");
+    const laneId = `res-${randomUUID().slice(0, 8)}`;
+    const lane = store.createLane({
+      id: laneId,
+      projectId: project.id,
+      issueNumber: null,
+      title: String(title || "Repo Research").trim().slice(0, 80),
+      stage: "scan",
+      status: "running",
+      worktreePath: null,
+      branch: "read-only",
+      activeRole: "research",
+      activeModel: resolved.model.id,
+      authorModel: resolved.model.id,
+      contextLimit: resolved.model.contextWindowTokens,
+    });
+    store.addLaneEvent({
+      laneId: lane.id,
+      kind: "research.started",
+      summary: `Researcher (${resolved.model.id}) inspecting ${project.name}: ${lane.title}`,
+    });
+    broadcast("lane.updated", lane);
+
+    let currentResearchStage = "scan";
+    const advanceResearchStage = (nextStage) => {
+      const order = { scan: 0, read: 1, report: 2 };
+      if ((order[nextStage] ?? -1) <= (order[currentResearchStage] ?? -1)) return;
+      currentResearchStage = nextStage;
+      const updated = store.updateLane(lane.id, { stage: nextStage });
+      broadcast("lane.updated", updated);
+    };
+
+    try {
+      const turn = await adapter.runTurn({
+        laneId: lane.id,
+        worktreePath: project.localPath,
+        model: resolved.model.id,
+        role: "audit",
+        prompt: String(prompt).trim(),
+        systemGuidance: [
+          `You are a read-only Researcher sub-agent for "${project.name}" (${project.repo}).`,
+          "Use hub_list_repo_files, hub_search_repo, and hub_read_repo_file to inspect docs and code.",
+          "Return a concise, structured summary of exact findings (file paths, gaps, and recommended items) so the Project Coordinator can act without reading raw files.",
+        ].join("\n"),
+        tools: buildRepoReadTools(project),
+        onEvent: (evt) => {
+          if (evt.type === "tool" && evt.phase === "start") {
+            if (evt.toolName === "hub_read_repo_file") advanceResearchStage("read");
+          } else if (evt.type === "output" && evt.text) {
+            advanceResearchStage("report");
+          } else if (evt.type === "context" && evt.hostContext) {
+            applyContextReading(store.getLane(lane.id), evt.hostContext).catch(() => {});
+          }
+        },
+      });
+
+      recordModelUsage({
+        projectId: project.id,
+        laneId: lane.id,
+        modelId: resolved.model.id,
+        role: "routine",
+        usage: turn.usage,
+      });
+      await applyContextReading(store.getLane(lane.id), turn.hostContext);
+      store.addLaneEvent({
+        laneId: lane.id,
+        kind: "research.completed",
+        summary: (turn.text || "Research complete.").slice(0, 2000),
+      });
+      const finished = store.updateLane(lane.id, { stage: "done", status: "idle" });
+      broadcast("lane.updated", finished);
+      await adapter.stopLaneProcess(lane.id).catch(() => {});
+      return { laneId: lane.id, model: resolved.model.id, summary: turn.text };
+    } catch (err) {
+      store.addLaneEvent({ laneId: lane.id, kind: "turn.failed", summary: err.message });
+      const failed = store.updateLane(lane.id, { stage: "done", status: "idle" });
+      broadcast("lane.updated", failed);
+      await adapter.stopLaneProcess(lane.id).catch(() => {});
+      return { laneId: lane.id, model: resolved.model.id, error: err.message };
+    }
+  }
+
+  function buildGitHubIssueTools(project) {
     return [
       {
         name: "hub_list_github_issues",
@@ -732,8 +1052,82 @@ export function createLocalRunner({
         },
       },
       {
+        name: "hub_file_github_issue",
+        description: "File a new GitHub bug, feature, or epic on this project repository with structured triage metadata (bugs must be P0 or P1).",
+        parameters: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Concise issue title" },
+            body: { type: "string", description: "Issue details, repro steps, or acceptance criteria" },
+            type: { type: "string", enum: ["bug", "feature", "epic"], description: "Issue type" },
+            priority: { type: "string", enum: ["P0", "P1", "P2", "P3"], description: "Priority (bugs must be P0 or P1)" },
+            lane: { type: "string", description: "Optional lane tag (e.g. ui, runner, core)" },
+          },
+          required: ["title", "type"],
+        },
+        handler: async (args) => {
+          if (!issueService) return { error: "GitHub issue service not configured" };
+          const created = await issueService.createIssue(project.repo, args);
+          if (created.number) {
+            store.claimIssue({
+              projectId: project.id,
+              issueNumber: created.number,
+              claimant: "triage-agent",
+              issueType: created.type,
+              priority: created.priority,
+              laneTag: created.lane,
+            });
+          }
+          return created;
+        },
+      },
+      {
+        name: "hub_triage_github_issue",
+        description: "Apply structured triage metadata (type, priority, lane) to an existing GitHub issue. Bugs must be P0 or P1.",
+        parameters: {
+          type: "object",
+          properties: {
+            issueNumber: { type: "number", description: "GitHub issue number" },
+            type: { type: "string", enum: ["bug", "feature", "epic"] },
+            priority: { type: "string", enum: ["P0", "P1", "P2", "P3"] },
+            lane: { type: "string", description: "Optional lane tag" },
+            comment: { type: "string", description: "Optional triage note" },
+          },
+          required: ["issueNumber", "type"],
+        },
+        handler: async (args) => {
+          if (!issueService) return { error: "GitHub issue service not configured" };
+          const res = await issueService.triageIssue(project.repo, args.issueNumber, args);
+          store.claimIssue({
+            projectId: project.id,
+            issueNumber: args.issueNumber,
+            claimant: "triaged",
+            issueType: res.type,
+            priority: res.priority,
+            laneTag: res.lane,
+          });
+          return res;
+        },
+      },
+      {
+        name: "hub_comment_github_issue",
+        description: "Post a standalone comment on an existing GitHub issue without modifying its labels or closing it.",
+        parameters: {
+          type: "object",
+          properties: {
+            issueNumber: { type: "number", description: "GitHub issue number to comment on" },
+            comment: { type: "string", description: "Comment text to post" },
+          },
+          required: ["issueNumber", "comment"],
+        },
+        handler: async (args) => {
+          if (!issueService) return { commented: false, error: "GitHub issue service not configured" };
+          return issueService.commentIssue(project.repo, args.issueNumber, args.comment);
+        },
+      },
+      {
         name: "hub_close_github_issue",
-        description: "Close an open GitHub issue on this project repository (e.g., shipped or duplicate issues) with an optional closing comment.",
+        description: "Close an open GitHub issue on this project repository (e.g., shipped, superseded, or duplicate issues) with an optional closing comment.",
         parameters: {
           type: "object",
           properties: {
@@ -746,6 +1140,161 @@ export function createLocalRunner({
           if (!issueService) return { closed: false, error: "GitHub issue service not configured" };
           return issueService.closeIssue(project.repo, args.issueNumber, args.comment || "");
         },
+      },
+    ];
+  }
+
+  async function runDelegatedIssueTriage(project, { title, prompt }) {
+    const resolved = registry.resolveRoleModel("routine");
+    const laneId = `tri-${randomUUID().slice(0, 8)}`;
+    const lane = store.createLane({
+      id: laneId,
+      projectId: project.id,
+      issueNumber: null,
+      title: String(title || "Issue Triage").trim().slice(0, 80),
+      stage: "inspect",
+      status: "running",
+      worktreePath: null,
+      branch: "github",
+      activeRole: "triage",
+      activeModel: resolved.model.id,
+      authorModel: resolved.model.id,
+      contextLimit: resolved.model.contextWindowTokens,
+    });
+    store.addLaneEvent({
+      laneId: lane.id,
+      kind: "triage.started",
+      summary: `Triage Agent (${resolved.model.id}) on ${project.repo}: ${lane.title}`,
+    });
+    broadcast("lane.updated", lane);
+
+    let currentStage = "inspect";
+    const advanceStage = (nextStage) => {
+      const order = { inspect: 0, classify: 1, sync: 2 };
+      if ((order[nextStage] ?? -1) <= (order[currentStage] ?? -1)) return;
+      currentStage = nextStage;
+      const updated = store.updateLane(lane.id, { stage: nextStage });
+      broadcast("lane.updated", updated);
+    };
+
+    try {
+      const turn = await adapter.runTurn({
+        laneId: lane.id,
+        worktreePath: project.localPath,
+        model: resolved.model.id,
+        role: "audit",
+        prompt: String(prompt).trim(),
+        systemGuidance: [
+          `You are the Issue Triage Agent for "${project.name}" (${project.repo}).`,
+          "Handle all GitHub issue I/O (listing, reading, deduplicating, filing, triaging, and closing issues) using your hub_*_github_issue tools.",
+          "Enforce the triage invariant: bugs MUST be P0 or P1; features/epics may be P0–P3.",
+          "Return a concise structured summary (issue numbers read, filed, triaged, or closed) so the Project Coordinator stays clean.",
+        ].join("\n"),
+        tools: buildGitHubIssueTools(project),
+        onEvent: (evt) => {
+          if (evt.type === "tool" && evt.phase === "start") {
+            if (evt.toolName === "hub_get_github_issue") {
+              advanceStage("classify");
+            } else if (["hub_file_github_issue", "hub_triage_github_issue", "hub_comment_github_issue", "hub_close_github_issue"].includes(evt.toolName)) {
+              advanceStage("sync");
+            }
+          } else if (evt.type === "tool" && evt.phase === "complete" && evt.toolName === "hub_list_github_issues") {
+            advanceStage("classify");
+          } else if (evt.type === "output" && evt.text) {
+            advanceStage("sync");
+          } else if (evt.type === "context" && evt.hostContext) {
+            applyContextReading(store.getLane(lane.id), evt.hostContext).catch(() => {});
+          }
+        },
+      });
+
+      recordModelUsage({
+        projectId: project.id,
+        laneId: lane.id,
+        modelId: resolved.model.id,
+        role: "routine",
+        usage: turn.usage,
+      });
+      await applyContextReading(store.getLane(lane.id), turn.hostContext);
+      store.addLaneEvent({
+        laneId: lane.id,
+        kind: "triage.completed",
+        summary: (turn.text || "Issue triage complete.").slice(0, 2000),
+      });
+      const finished = store.updateLane(lane.id, { stage: "done", status: "idle" });
+      broadcast("lane.updated", finished);
+      await adapter.stopLaneProcess(lane.id).catch(() => {});
+      return { laneId: lane.id, model: resolved.model.id, summary: turn.text };
+    } catch (err) {
+      store.addLaneEvent({ laneId: lane.id, kind: "turn.failed", summary: err.message });
+      const failed = store.updateLane(lane.id, { stage: "done", status: "idle" });
+      broadcast("lane.updated", failed);
+      await adapter.stopLaneProcess(lane.id).catch(() => {});
+      return { laneId: lane.id, model: resolved.model.id, error: err.message };
+    }
+  }
+
+  function buildProjectCoordinatorTools(project) {
+    return [
+      {
+        name: "hub_delegate_read_audit",
+        description: "Delegate multi-file reading, design-doc auditing, or codebase exploration to a cheap read-only Researcher sub-agent (gpt-6-luna) that appears live on the spline graph. ALWAYS prefer this over reading multiple files yourself so your Coordinator context stays clean.",
+        parameters: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Short label shown on the Researcher graph node (e.g. 'Audit design docs vs issues')" },
+            prompt: { type: "string", description: "Concrete research/audit question and what structured summary to return" },
+          },
+          required: ["title", "prompt"],
+        },
+        handler: async (args) => runDelegatedResearch(project, args),
+      },
+      {
+        name: "hub_delegate_issue_triage",
+        description: "Delegate ALL GitHub issue I/O (listing/reading open issues, checking duplicates, filing new bugs/features/epics, triaging priorities/lanes, or closing superseded issues) to a spawned Issue Triage Agent (gpt-6-luna) that appears live on the spline graph.",
+        parameters: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Short label shown on the Triage Agent graph node (e.g. 'File 6 pivot epics & issues')" },
+            prompt: { type: "string", description: "Exact GitHub issue operations to perform (list, read, file, triage, or close) and what structured summary to return" },
+          },
+          required: ["title", "prompt"],
+        },
+        handler: async (args) => runDelegatedIssueTriage(project, args),
+      },
+      ...buildRepoReadTools(project),
+      {
+        name: "hub_search_knowledge",
+        description: "Search shared global and project knowledge notes for durable conventions, decisions, and lessons.",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Optional search query" },
+          },
+        },
+        handler: async (args) => store.listKnowledgeNotes({ projectId: project.id, query: args.query || null }),
+      },
+      {
+        name: "hub_save_knowledge",
+        description: "Save a durable lesson, convention, or decision to the shared project or global knowledge base.",
+        parameters: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            content: { type: "string" },
+            scope: { type: "string", enum: ["project", "global"] },
+            tags: { type: "array", items: { type: "string" } },
+          },
+          required: ["title", "content"],
+        },
+        handler: async (args) => store.upsertKnowledgeNote({
+          scope: args.scope === "global" ? "global" : "project",
+          projectId: args.scope === "global" ? null : project.id,
+          title: args.title,
+          content: args.content,
+          tags: args.tags || [],
+          author: "coordinator",
+        }),
       },
       {
         name: "hub_list_lanes",
@@ -804,7 +1353,7 @@ export function createLocalRunner({
               enrichedPrompt = [
                 `GitHub Issue #${issue.number}: ${issue.title}`,
                 issue.body ? `\nIssue Body:\n${issue.body.slice(0, 4000)}` : "",
-                "\n(Issue details are already provided above—do NOT run `gh issue view` again.)",
+                "\n(Issue details are already provided above—do NOT run `gh issue view` again. Verify changes via `node --test`, `npm test`, `npm run build`, or repo-local `scripts/*.mjs` rather than `node -e` inline evals.)",
                 `\nInstructions:\n${args.prompt}`,
               ].join("\n");
             }
@@ -903,6 +1452,36 @@ export function createLocalRunner({
         },
         handler: async (args) => restartProjectCoordinator(args.projectId),
       },
+      {
+        name: "hub_search_knowledge",
+        description: "Search all global and project knowledge notes across the Hub.",
+        parameters: {
+          type: "object",
+          properties: { query: { type: "string" } },
+        },
+        handler: async (args) => store.listKnowledgeNotes({ query: args.query || null }),
+      },
+      {
+        name: "hub_save_knowledge",
+        description: "Save a durable global knowledge note shared across all projects.",
+        parameters: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            content: { type: "string" },
+            tags: { type: "array", items: { type: "string" } },
+          },
+          required: ["title", "content"],
+        },
+        handler: async (args) => store.upsertKnowledgeNote({
+          scope: "global",
+          projectId: null,
+          title: args.title,
+          content: args.content,
+          tags: args.tags || [],
+          author: "hub-coordinator",
+        }),
+      },
     ];
   }
 
@@ -941,6 +1520,7 @@ export function createLocalRunner({
       : [
           `You are the Command Hub v2 Project Coordinator for "${project.name}" (${project.repo}).`,
           "You plan, brainstorm, and coordinate workers in isolated Git worktrees using your Hub tools when directed.",
+          "To protect your Coordinator context window and keep token spend low, DEFAULT to `hub_delegate_read_audit` (spawns a visible gpt-6-luna Researcher node on the graph) for multi-file reads/design-doc audits, and use `hub_delegate_issue_triage` (spawns a visible gpt-6-luna Triage Agent on the graph) for ALL GitHub issue I/O (listing, reading, filing, triaging, closing). Use `hub_search_repo` / `hub_read_repo_file` directly only for quick 1-file spot checks.",
           `Merge mode: ${project.autoMerge ? "AUTO-MERGE ON (avoid picking issues that require human visual/feel testing when running unattended)" : "MANUAL APPROVAL (call hub_request_ship_approval after review passes to pop a Review & Ship card in Needs-You)"}.`,
           "Active worker lanes keep running untouched while you chat. Wait for operator direction before dispatching new work.",
           "Be concise and practical.",
@@ -1007,6 +1587,7 @@ export function createLocalRunner({
     resolveShipDecision,
     transitionLaneStage,
     decideApproval,
+    isUrlHostAllowed,
     sendCoordinatorMessage,
     restartProjectCoordinator,
     getWorktreeDiff,

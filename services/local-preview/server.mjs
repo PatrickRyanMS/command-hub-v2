@@ -30,6 +30,11 @@ for (const apr of store.listApprovals({ status: "pending" })) {
 for (const lane of store.listLanes(null)) {
   if (lane.status === "running" || lane.status === "paused") {
     store.updateLane(lane.id, { status: "idle" });
+    store.addLaneEvent({
+      laneId: lane.id,
+      kind: "lane.interrupted",
+      summary: "Interrupted by Hub server restart — ask the Coordinator to resume or inspect diff.",
+    });
   }
   // Clear already-shipped lanes (worktree removed after merge) off the active canvas.
   if (lane.stage === "ship" && !lane.worktreePath) {
@@ -54,7 +59,11 @@ store.upsertProject({
 });
 
 let emitRef = () => {};
-const adapter = createCopilotSdkAdapter({ stateRoot: SDK_STATE_ROOT });
+let isUrlHostAllowedRef = () => false;
+const adapter = createCopilotSdkAdapter({
+  stateRoot: SDK_STATE_ROOT,
+  isUrlHostAllowed: (host) => isUrlHostAllowedRef(host),
+});
 const runner = createLocalRunner({
   store,
   registry,
@@ -63,6 +72,7 @@ const runner = createLocalRunner({
   worktreesRoot: WORKTREES_ROOT,
   emit: (evt) => emitRef(evt),
 });
+isUrlHostAllowedRef = runner.isUrlHostAllowed;
 
 const { server, emitSse, closeAllSse } = createHubServer({ store, registry, runner, issueService, previewManager });
 emitRef = emitSse;

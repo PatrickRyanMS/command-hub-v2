@@ -8,16 +8,26 @@ const ENV_KEYS = new Set([
   "GITHUB_TOKEN", "GH_TOKEN",
 ]);
 
+export function hasShellChainingOrEval(commandText) {
+  if (typeof commandText !== "string") return false;
+  return (
+    /[;&|]/.test(commandText) ||
+    /^\s*\$[a-z_][a-z0-9_]*\s*=/i.test(commandText) ||
+    /\b(?:node|python|python3)\s+[^;\n]*\s(?:-e|--eval|-c)\b/i.test(commandText)
+  );
+}
+
 export function isSafeAutonomousShell(commandText) {
   if (typeof commandText !== "string" || !commandText.trim()) return false;
-  // Reject destructive/network/install/push operations; allow only safe local read/test/git-inspect segments.
-  if (/\b(push|reset\s+--hard|clean\s+-fd|rm\s+-rf|Remove-Item|npm\s+install|curl|Invoke-WebRequest|iwr)\b/i.test(commandText)) {
+  // Enforce standalone commands only: never auto-approve chained/piped commands or inline evals.
+  if (hasShellChainingOrEval(commandText)) return false;
+  // Reject destructive/network/install/push operations; allow only safe standalone local read/test/build/git-inspect commands.
+  if (/\b(push|reset\s+--hard|clean\s+-fd|rm\s+-rf|Remove-Item|npm\s+(?:install|i|ci|publish|uninstall)|cargo\s+install|curl|Invoke-WebRequest|iwr)\b/i.test(commandText)) {
     return false;
   }
-  const segments = commandText.split(/[;&|]+/).map((s) => s.trim()).filter(Boolean);
-  if (!segments.length) return false;
-  const SAFE_SEGMENT = /^(?:git\s+(?:--no-pager\s+)?(?:status|diff|log|show|rev-parse|branch|ls-files|ls-tree|grep|cat-file|describe|shortlog)|node\s+--test|gh\s+issue\s+(?:view|list)|Get-Content|Select-String|Get-ChildItem|Select-Object|Where-Object|Sort-Object|Measure-Object)\b/i;
-  return segments.every((seg) => SAFE_SEGMENT.test(seg));
+  const cmd = commandText.trim();
+  const SAFE_COMMAND = /^(?:git\s+(?:--no-pager\s+)?(?:status|diff|log|show|rev-parse|branch|ls-files|ls-tree|grep|cat-file|describe|shortlog|check-ignore)|node\s+(?:--test|--check|--version|-v|(?:\.[\\/])?scripts[\\/][^\s]+\.(?:mjs|cjs|js))|npm\s+(?:--version|-v|test|view|info|show|ls|run\s+(?:test|build|lint|typecheck|check|verify)(?::[a-z0-9_-]+)?)|(?:rustc|cargo|python)\s+--version|gh\s+issue\s+(?:view|list)|Get-Command|Get-Content|Select-String|Get-ChildItem)\b/i;
+  return SAFE_COMMAND.test(cmd) && !cmd.includes("..");
 }
 
 function resolveWorktreeGitDirs(workingDirectory) {
@@ -40,6 +50,33 @@ function resolveWorktreeGitDirs(workingDirectory) {
     // Ignore if .git is a directory or unreadable
   }
   return dirs;
+}
+
+export function normalizeUrlHost(urlText) {
+  if (typeof urlText !== "string" || !urlText.trim()) return null;
+  try {
+    const u = new URL(urlText.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+export function classifyWorktreePath(workingDirectory, targetPath, { allowGitMetaDirs = [] } = {}) {
+  if (typeof targetPath !== "string" || !targetPath.trim()) {
+    return { status: "malformed", reason: "Empty file path. Retry using a repository-relative path inside the worktree." };
+  }
+  if (/[\u0000-\u001f\u007f?*]/.test(targetPath)) {
+    return {
+      status: "malformed",
+      reason: `Malformed path "${targetPath}" (contains control characters or wildcards). Retry using a clean repository-relative path inside the worktree (e.g. "src/index.mjs").`,
+    };
+  }
+  if (isPathInside(workingDirectory, targetPath) || allowGitMetaDirs.some((d) => isPathInside(d, targetPath))) {
+    return { status: "inside" };
+  }
+  return { status: "outside" };
 }
 
 function isPathInside(rootDir, candidatePath) {
@@ -66,6 +103,7 @@ function formatPermissionTitle(request, laneId) {
 }
 
 function formatPermissionPreview(request) {
+  if (request?.url) return `url: ${String(request.url)}`;
   if (request?.fullCommandText) return String(request.fullCommandText);
   if (request?.command) return String(request.command);
   if (request?.fileName) return `${request.kind || "write"}: ${request.fileName}`;
@@ -87,7 +125,8 @@ export function createCopilotSdkAdapter({
   stateRoot,
   createClient = null,
   autoApproveReads = true,
-  turnTimeoutMs = 180_000,
+  turnTimeoutMs = 600_000,
+  isUrlHostAllowed = null,
 } = {}) {
   const sessions = new Map(); // key -> { client, session, model, workingDirectory, contextInfo, activeTurn }
   const creatingSessions = new Map(); // key -> Promise to serialize concurrent creation
@@ -164,7 +203,7 @@ export function createCopilotSdkAdapter({
         additionalDirectories: [],
         streaming: true,
         infiniteSessions: { enabled: false },
-        ...(isCoordinator
+        ...(isCoordinator || tools.length
           ? {
               tools,
               availableTools: tools.map((t) => `custom:${t.name}`),
@@ -173,8 +212,8 @@ export function createCopilotSdkAdapter({
             }
           : {}),
         onPermissionRequest: async (request) => {
-          // Approve explicitly supplied Hub coordination tools on coordinator sessions.
-          if (isCoordinator && request?.kind === "custom-tool" && customToolNames.has(request?.toolName)) {
+          // Approve explicitly supplied Hub custom tools (coordinator & read-only researcher sessions).
+          if (request?.kind === "custom-tool" && customToolNames.has(request?.toolName)) {
             return { kind: "approve-once" };
           }
           // Coordinator and read-only reviewers may never write or run shell commands.
@@ -184,19 +223,40 @@ export function createCopilotSdkAdapter({
           const targetPath = request?.resolvedPath || request?.path || request?.fileName;
           const noBypass = !request?.managedApprovalRequired && !request?.requestSandboxBypass;
           const gitMetaDirs = request?.kind === "read" ? resolveWorktreeGitDirs(workingDirectory) : [];
-          const inWorktree = targetPath && isPathInside(workingDirectory, targetPath);
-          const inGitMetaRead = request?.kind === "read" && targetPath && gitMetaDirs.some((d) => isPathInside(d, targetPath));
-          // Auto-approve safe reads inside the worktree (or its linked .git metadata) AND writes strictly inside the worktree.
-          if (
-            autoApproveReads &&
-            noBypass &&
-            ((request?.kind === "read" && (inWorktree || inGitMetaRead)) || (!isReadOnly && request?.kind === "write" && inWorktree))
-          ) {
-            return { kind: "approve-once" };
+          // Auto-reject malformed paths (e.g. \t tab escapes, ?/* wildcards) with retry feedback,
+          // auto-approve clean in-worktree paths, and route clean outside-worktree paths (e.g. Stream Deck OS folder) to Needs-You.
+          if ((request?.kind === "read" || request?.kind === "write") && targetPath) {
+            const pathClass = classifyWorktreePath(workingDirectory, String(targetPath), {
+              allowGitMetaDirs: request?.kind === "read" ? gitMetaDirs : [],
+            });
+            if (pathClass.status === "malformed") {
+              return { kind: "reject", feedback: pathClass.reason };
+            }
+            if (pathClass.status === "inside" && autoApproveReads && noBypass && (request?.kind === "read" || !isReadOnly)) {
+              return { kind: "approve-once" };
+            }
           }
-          // Auto-approve safe read-only/test shell commands inside the isolated worktree.
-          if (!isReadOnly && noBypass && request?.kind === "shell" && isSafeAutonomousShell(request?.fullCommandText || request?.command)) {
-            return { kind: "approve-once" };
+          // Auto-approve URL fetches whose base host was explicitly approved by the operator.
+          if (request?.kind === "url" && request?.url && typeof isUrlHostAllowed === "function") {
+            const host = normalizeUrlHost(String(request.url));
+            if (host && isUrlHostAllowed(host)) {
+              return { kind: "approve-once" };
+            }
+          }
+          // Auto-reject chained/piped shell commands and inline evals with immediate retry feedback
+          // so workers split them into clean standalone commands instead of interrupting the operator.
+          if (!isReadOnly && request?.kind === "shell") {
+            const cmdText = request?.fullCommandText || request?.command || "";
+            if (hasShellChainingOrEval(cmdText)) {
+              return {
+                kind: "reject",
+                feedback:
+                  "Do not chain or pipe shell commands (no ';', '&&', '||', or '|') and do not use inline 'node -e' / 'python -c' evals. Retry by running one standalone command per shell call (e.g. 'git status --short', 'node --test', 'npm run build').",
+              };
+            }
+            if (noBypass && isSafeAutonomousShell(cmdText)) {
+              return { kind: "approve-once" };
+            }
           }
           // Route consequential commands (push, install, unknown shell, outside-worktree paths) to Needs-You.
           if (typeof holder.requestApproval === "function") {
@@ -211,23 +271,38 @@ export function createCopilotSdkAdapter({
             }
             return {
               kind: "reject",
-              feedback: decision?.decisionNote || "Denied by operator in Command Hub Needs-You inbox.",
+              feedback:
+                decision?.decisionNote ||
+                "Denied by operator in Command Hub Needs-You inbox. Do not stop the task—retry using a valid repository-relative path or approved command inside your worktree.",
             };
           }
           return { kind: "reject", feedback: "No operator approval channel attached." };
         },
         onEvent: (event) => {
           const data = event?.data ?? {};
+          const appendOutput = (chunk, msgId) => {
+            if (!chunk) return;
+            const newMessage = Boolean(msgId && holder.lastMessageId && msgId !== holder.lastMessageId);
+            if ((holder.needsBreak || newMessage) && holder.turnText.trim().length > 0 && !holder.turnText.endsWith("\n\n")) {
+              const sep = holder.turnText.endsWith("\n") ? "\n" : "\n\n";
+              holder.turnText += sep;
+              holder.onEvent?.({ type: "output", text: sep });
+            }
+            holder.needsBreak = false;
+            if (msgId) holder.lastMessageId = msgId;
+            holder.turnText += chunk;
+            holder.onEvent?.({ type: "output", text: chunk });
+          };
           if (event.type === "assistant.message_delta" && data.deltaContent) {
             if (data.messageId) holder.streamedIds.add(data.messageId);
-            holder.turnText += data.deltaContent;
-            holder.onEvent?.({ type: "output", text: data.deltaContent });
+            appendOutput(data.deltaContent, data.messageId);
           } else if (event.type === "assistant.message" && data.content && !holder.streamedIds.has(data.messageId)) {
-            holder.turnText += data.content;
-            holder.onEvent?.({ type: "output", text: data.content });
+            appendOutput(data.content, data.messageId);
           } else if (event.type === "tool.execution_start") {
+            if (holder.turnText.trim().length > 0) holder.needsBreak = true;
             holder.onEvent?.({ type: "tool", phase: "start", toolName: data.toolName || "tool" });
           } else if (event.type === "tool.execution_complete") {
+            if (holder.turnText.trim().length > 0) holder.needsBreak = true;
             holder.onEvent?.({ type: "tool", phase: "complete", toolName: data.toolName || "tool" });
           } else if (event.type === "session.usage_info") {
             if (Number.isSafeInteger(data.currentTokens) && Number.isSafeInteger(data.tokenLimit) && data.tokenLimit > 0) {
@@ -323,6 +398,8 @@ export function createCopilotSdkAdapter({
     holder.turnText = "";
     holder.lastUsage = null;
     holder.streamedIds = new Set();
+    holder.lastMessageId = null;
+    holder.needsBreak = false;
 
     const fullPrompt = systemGuidance ? `${systemGuidance}\n\n${prompt}` : prompt;
     const response = await holder.session.sendAndWait({ prompt: fullPrompt }, turnTimeoutMs);

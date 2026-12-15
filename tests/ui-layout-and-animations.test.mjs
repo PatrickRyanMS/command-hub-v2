@@ -2,19 +2,38 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { isSafeAutonomousShell } from "../src/runner/copilot-sdk-adapter.mjs";
+import { classifyWorktreePath, hasShellChainingOrEval, isSafeAutonomousShell } from "../src/runner/copilot-sdk-adapter.mjs";
 
 describe("Autonomous Worktree Shell Policy", () => {
-  it("allows safe read-only git, test, and PowerShell inspection pipes", () => {
+  it("auto-rejects malformed paths while routing clean outside-worktree paths to Needs-You", () => {
+    const wt = "C:\\repo\\.local-preview\\worktrees\\hub-world\\lane-123";
+    assert.equal(classifyWorktreePath(wt, "src/index.mjs").status, "inside");
+    assert.equal(classifyWorktreePath(wt, "C:\\Users\\patricr\\sourceControl\\github\testbed?").status, "malformed");
+    assert.equal(classifyWorktreePath(wt, "C:\\Users\\patricr\\AppData\\Roaming\\Elgato\\StreamDeck\\Plugins").status, "outside");
+  });
+
+  it("allows safe standalone git, test, build, and inspection commands", () => {
     assert.equal(isSafeAutonomousShell("git status --short"), true);
-    assert.equal(isSafeAutonomousShell("git status --short; Get-ChildItem -Force | Select-Object Name,Mode"), true);
     assert.equal(isSafeAutonomousShell("node --test tests/card-store.test.mjs"), true);
+    assert.equal(isSafeAutonomousShell("node --version"), true);
+    assert.equal(isSafeAutonomousShell("Get-Command cargo, rustc -ErrorAction SilentlyContinue"), true);
+    assert.equal(isSafeAutonomousShell("npm run build"), true);
+    assert.equal(isSafeAutonomousShell("node scripts\\build-web.mjs"), true);
+    assert.equal(isSafeAutonomousShell("git check-ignore dist\\index.html"), true);
     assert.equal(isSafeAutonomousShell("gh issue view 147 --json title,body --repo PatrickRyanMS/hub-world"), true);
+  });
+
+  it("rejects piped/chained shell commands and inline evals so workers split them cleanly", () => {
+    assert.equal(hasShellChainingOrEval("git status --short; Get-ChildItem -Force | Select-Object Name"), true);
+    assert.equal(isSafeAutonomousShell("git status --short; Get-ChildItem -Force | Select-Object Name"), false);
+    assert.equal(hasShellChainingOrEval("python -c \"import sys; print(sys.version)\""), true);
+    assert.equal(isSafeAutonomousShell("node -e \"console.log(1)\""), false);
   });
 
   it("blocks consequential push, install, network, and destructive commands", () => {
     assert.equal(isSafeAutonomousShell("git push origin main"), false);
     assert.equal(isSafeAutonomousShell("npm install lodash"), false);
+    assert.equal(isSafeAutonomousShell("node scripts/../evil.mjs"), false);
     assert.equal(isSafeAutonomousShell("rm -rf src"), false);
     assert.equal(isSafeAutonomousShell("git reset --hard HEAD~1"), false);
     assert.equal(isSafeAutonomousShell("curl https://example.com"), false);
@@ -41,10 +60,16 @@ describe("Keyed DOM Reconciliation & Animation Contracts", () => {
     assert.match(appSource, /gradientUnits="userSpaceOnUse"/);
   });
 
-  it("choreographs 4-beat lane dehydration (card collapse -> inner spline -> ring scale(0) -> outer spline retract)", () => {
+  it("choreographs symmetric 6-beat lane hydration and dehydration with non-scaling ring stroke", () => {
+    assert.match(appSource, /function hydrateLaneRow\(/);
     assert.match(appSource, /function dehydrateLaneRow\(/);
-    assert.match(cssSource, /\.lane-row-group\.dehydrating \.lane-agent-card\s*\{[^}]*scaleX\(0\)/);
-    assert.match(cssSource, /\.lane-row-group\.dehydrating \.lane-issue-ring-wrap\s*\{[^}]*scale\(0\)/);
+    assert.match(appSource, /vector-effect="non-scaling-stroke"/);
+    assert.match(cssSource, /\.lane-row-group\.hydrating-init \.lane-ring-geometry\s*\{[^}]*scale\(0\.01\)/);
+    assert.match(cssSource, /\.lane-row-group\.hydrating-init \.lane-card-shell\s*\{[^}]*scaleX\(0\)/);
+    assert.match(cssSource, /\.lane-row-group\.dehydrating \.lane-card-content\s*\{[^}]*opacity:\s*0/);
+    assert.match(cssSource, /\.lane-row-group\.dehydrating \.lane-card-shell\s*\{[^}]*scaleX\(0\)/);
+    assert.match(cssSource, /\.lane-row-group\.dehydrating \.lane-ring-geometry\s*\{[^}]*scale\(0\.01\)/);
+    assert.match(cssSource, /\.spline-hydrating\s*\{/);
     assert.match(cssSource, /\.spline-retracting\s*\{/);
   });
 });

@@ -10,6 +10,14 @@ export const VALID_STAGES = [
   "review",
   "ship",
   "blocked",
+  // Researcher work-type phases
+  "scan",
+  "read",
+  "report",
+  // Issue Triage work-type phases
+  "inspect",
+  "classify",
+  "sync",
   // Legacy aliases retained for existing lanes
   "triage",
   "coding",
@@ -142,6 +150,70 @@ export function createHubStore(dbPath = ":memory:") {
       capabilities_json TEXT NOT NULL DEFAULT '{}',
       last_seen_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS issue_claims (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      issue_number INTEGER NOT NULL,
+      lane_id TEXT REFERENCES lanes(id) ON DELETE SET NULL,
+      claimant TEXT NOT NULL DEFAULT 'hub',
+      issue_type TEXT NOT NULL DEFAULT 'feature',
+      priority TEXT NOT NULL DEFAULT 'P2',
+      lane_tag TEXT,
+      claimed_at TEXT NOT NULL,
+      released_at TEXT,
+      PRIMARY KEY (project_id, issue_number)
+    );
+
+    CREATE TABLE IF NOT EXISTS library_syncs (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      version TEXT NOT NULL,
+      synced_files INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'synced',
+      synced_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS status_events (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT UNIQUE NOT NULL,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      lane_id TEXT REFERENCES lanes(id) ON DELETE SET NULL,
+      issue_number INTEGER,
+      event_date TEXT NOT NULL,
+      stoplight TEXT NOT NULL CHECK(stoplight IN ('green', 'yellow', 'red')) DEFAULT 'green',
+      headline TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      stage_label TEXT NOT NULL DEFAULT 'shipped',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS weekly_drafts (
+      id TEXT PRIMARY KEY,
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('candidates', 'wording_review', 'approved', 'delivered')) DEFAULT 'candidates',
+      candidates_json TEXT NOT NULL DEFAULT '[]',
+      selected_indices_json TEXT NOT NULL DEFAULT '[]',
+      approved_highlights_json TEXT NOT NULL DEFAULT '[]',
+      intro_line TEXT,
+      signoff_mode TEXT NOT NULL DEFAULT 'weekend',
+      email_markdown TEXT,
+      email_html TEXT,
+      monthly_narratives_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS knowledge_notes (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL CHECK(scope IN ('global', 'project')) DEFAULT 'project',
+      project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      content TEXT NOT NULL,
+      author TEXT NOT NULL DEFAULT 'operator',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Idempotent column migrations for existing .local-preview/hub.sqlite databases
@@ -207,6 +279,19 @@ export function createHubStore(dbPath = ":memory:") {
 
   function setProjectAutoMerge(id, enabled = false) {
     db.prepare("UPDATE projects SET auto_merge = ? WHERE id = ?").run(enabled ? 1 : 0, id);
+    return getProject(id);
+  }
+
+  function setProjectWeeklyInclusion(id, includeInWeekly = true) {
+    const project = getProject(id);
+    if (!project) return null;
+    if (project.category === "personal" && includeInWeekly) {
+      const err = new Error("Personal projects are permanently excluded from work weekly updates.");
+      err.statusCode = 400;
+      throw err;
+    }
+    const flag = project.category === "personal" ? 0 : includeInWeekly ? 1 : 0;
+    db.prepare("UPDATE projects SET include_in_weekly = ? WHERE id = ?").run(flag, id);
     return getProject(id);
   }
 
@@ -531,6 +616,313 @@ export function createHubStore(dbPath = ":memory:") {
     }));
   }
 
+  // --- Phase 2: Issue Spine (Triage & Lane Claims) ---
+  function claimIssue({
+    projectId,
+    issueNumber,
+    laneId = null,
+    claimant = "hub",
+    issueType = "feature",
+    priority = "P2",
+    laneTag = null,
+  }) {
+    const num = Number(issueNumber);
+    if (!Number.isSafeInteger(num) || num <= 0) {
+      throw new Error("claimIssue requires a positive integer issueNumber.");
+    }
+    const ts = nowIso();
+    const existing = db
+      .prepare("SELECT * FROM issue_claims WHERE project_id = ? AND issue_number = ?")
+      .get(projectId, num);
+    if (existing) {
+      db.prepare(`
+        UPDATE issue_claims
+        SET lane_id = COALESCE(?, lane_id),
+            claimant = ?,
+            issue_type = ?,
+            priority = ?,
+            lane_tag = COALESCE(?, lane_tag),
+            claimed_at = ?,
+            released_at = NULL
+        WHERE project_id = ? AND issue_number = ?
+      `).run(laneId, claimant, issueType, priority, laneTag, ts, projectId, num);
+    } else {
+      db.prepare(`
+        INSERT INTO issue_claims (project_id, issue_number, lane_id, claimant, issue_type, priority, lane_tag, claimed_at, released_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      `).run(projectId, num, laneId, claimant, issueType, priority, laneTag, ts);
+    }
+    return mapIssueClaim(
+      db.prepare("SELECT * FROM issue_claims WHERE project_id = ? AND issue_number = ?").get(projectId, num),
+    );
+  }
+
+  function releaseIssueClaim({ projectId = null, issueNumber = null, laneId = null }) {
+    const ts = nowIso();
+    if (laneId) {
+      db.prepare("UPDATE issue_claims SET released_at = ?, lane_id = NULL WHERE lane_id = ? AND released_at IS NULL").run(ts, laneId);
+      return { released: true, laneId };
+    }
+    if (projectId && issueNumber) {
+      db.prepare("UPDATE issue_claims SET released_at = ?, lane_id = NULL WHERE project_id = ? AND issue_number = ?").run(
+        ts,
+        projectId,
+        Number(issueNumber),
+      );
+      return { released: true, projectId, issueNumber: Number(issueNumber) };
+    }
+    return { released: false };
+  }
+
+  function listIssueClaims(projectId = null, { activeOnly = false } = {}) {
+    const clauses = [];
+    const params = [];
+    if (projectId) {
+      clauses.push("project_id = ?");
+      params.push(projectId);
+    }
+    if (activeOnly) {
+      clauses.push("released_at IS NULL");
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    return db.prepare(`SELECT * FROM issue_claims ${where} ORDER BY claimed_at DESC`).all(...params).map(mapIssueClaim);
+  }
+
+  // --- Phase 2: Capability Library Syncs ---
+  function recordLibrarySync({ projectId, version, syncedFiles = 0, status = "synced", syncedAt = nowIso() }) {
+    const existing = db.prepare("SELECT project_id FROM library_syncs WHERE project_id = ?").get(projectId);
+    if (existing) {
+      db.prepare("UPDATE library_syncs SET version = ?, synced_files = ?, status = ?, synced_at = ? WHERE project_id = ?").run(
+        version,
+        syncedFiles,
+        status,
+        syncedAt,
+        projectId,
+      );
+    } else {
+      db.prepare("INSERT INTO library_syncs (project_id, version, synced_files, status, synced_at) VALUES (?, ?, ?, ?, ?)").run(
+        projectId,
+        version,
+        syncedFiles,
+        status,
+        syncedAt,
+      );
+    }
+    return listLibrarySyncs().find((s) => s.projectId === projectId);
+  }
+
+  function listLibrarySyncs() {
+    return db.prepare("SELECT * FROM library_syncs ORDER BY project_id ASC").all().map((row) => ({
+      projectId: row.project_id,
+      version: row.version,
+      syncedFiles: row.synced_files,
+      status: row.status,
+      syncedAt: row.synced_at,
+    }));
+  }
+
+  // --- Phase 2: Idempotent Status Events & Weekly Drafts ---
+  function recordStatusEvent({
+    idempotencyKey,
+    projectId,
+    laneId = null,
+    issueNumber = null,
+    eventDate = nowIso().slice(0, 10),
+    stoplight = "green",
+    headline,
+    outcome,
+    stageLabel = "shipped",
+  }) {
+    const key = String(idempotencyKey || `evt:${projectId}:${eventDate}:${headline}`).trim();
+    const existing = db.prepare("SELECT * FROM status_events WHERE idempotency_key = ?").get(key);
+    if (existing) {
+      return { event: mapStatusEvent(existing), deduplicated: true };
+    }
+    const id = `sev-${randomUUID().slice(0, 8)}`;
+    const ts = nowIso();
+    db.prepare(`
+      INSERT INTO status_events (
+        id, idempotency_key, project_id, lane_id, issue_number, event_date,
+        stoplight, headline, outcome, stage_label, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, key, projectId, laneId, issueNumber, eventDate, stoplight, headline, outcome, stageLabel, ts);
+    const created = db.prepare("SELECT * FROM status_events WHERE id = ?").get(id);
+    return { event: mapStatusEvent(created), deduplicated: false };
+  }
+
+  function listStatusEvents({ startDate = null, endDate = null, projectId = null, limit = 200 } = {}) {
+    const clauses = [];
+    const params = [];
+    if (startDate) {
+      clauses.push("event_date >= ?");
+      params.push(startDate);
+    }
+    if (endDate) {
+      clauses.push("event_date <= ?");
+      params.push(endDate);
+    }
+    if (projectId) {
+      clauses.push("project_id = ?");
+      params.push(projectId);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(limit);
+    return db
+      .prepare(`SELECT * FROM status_events ${where} ORDER BY event_date DESC, created_at DESC LIMIT ?`)
+      .all(...params)
+      .map(mapStatusEvent);
+  }
+
+  function createWeeklyDraft({
+    id = `wk-${randomUUID().slice(0, 8)}`,
+    startDate,
+    endDate,
+    status = "candidates",
+    candidates = [],
+    selectedIndices = [],
+    approvedHighlights = [],
+    introLine = null,
+    signoffMode = "weekend",
+    emailMarkdown = null,
+    emailHtml = null,
+    monthlyNarratives = [],
+  }) {
+    const ts = nowIso();
+    db.prepare(`
+      INSERT INTO weekly_drafts (
+        id, start_date, end_date, status, candidates_json, selected_indices_json,
+        approved_highlights_json, intro_line, signoff_mode, email_markdown, email_html,
+        monthly_narratives_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      startDate,
+      endDate,
+      status,
+      JSON.stringify(candidates),
+      JSON.stringify(selectedIndices),
+      JSON.stringify(approvedHighlights),
+      introLine,
+      signoffMode,
+      emailMarkdown,
+      emailHtml,
+      JSON.stringify(monthlyNarratives),
+      ts,
+      ts,
+    );
+    return getWeeklyDraft(id);
+  }
+
+  function getWeeklyDraft(id) {
+    const row = db.prepare("SELECT * FROM weekly_drafts WHERE id = ?").get(id);
+    return row ? mapWeeklyDraft(row) : null;
+  }
+
+  function updateWeeklyDraft(id, patch) {
+    const allowed = {
+      status: "status",
+      candidates: "candidates_json",
+      selectedIndices: "selected_indices_json",
+      approvedHighlights: "approved_highlights_json",
+      introLine: "intro_line",
+      signoffMode: "signoff_mode",
+      emailMarkdown: "email_markdown",
+      emailHtml: "email_html",
+      monthlyNarratives: "monthly_narratives_json",
+    };
+    const jsonFields = new Set(["candidates", "selectedIndices", "approvedHighlights", "monthlyNarratives"]);
+    const sets = [];
+    const values = [];
+    for (const [key, col] of Object.entries(allowed)) {
+      if (Object.hasOwn(patch, key)) {
+        sets.push(`${col} = ?`);
+        values.push(jsonFields.has(key) ? JSON.stringify(patch[key]) : patch[key]);
+      }
+    }
+    sets.push("updated_at = ?");
+    values.push(nowIso());
+    values.push(id);
+    db.prepare(`UPDATE weekly_drafts SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+    return getWeeklyDraft(id);
+  }
+
+  function listWeeklyDrafts(limit = 20) {
+    return db
+      .prepare("SELECT * FROM weekly_drafts ORDER BY created_at DESC LIMIT ?")
+      .all(limit)
+      .map(mapWeeklyDraft);
+  }
+
+  // --- Phase 2: Shared Knowledge Base ---
+  function upsertKnowledgeNote({
+    id = null,
+    scope = "project",
+    projectId = null,
+    title,
+    tags = [],
+    content,
+    author = "operator",
+  }) {
+    const normalizedScope = scope === "global" ? "global" : "project";
+    const resolvedProjectId = normalizedScope === "global" ? null : projectId;
+    if (normalizedScope === "project" && !resolvedProjectId) {
+      const err = new Error("Project-scoped knowledge notes require a projectId.");
+      err.statusCode = 400;
+      throw err;
+    }
+    const ts = nowIso();
+    const noteId = id || `kn-${randomUUID().slice(0, 8)}`;
+    const cleanTags = Array.isArray(tags)
+      ? tags.map((t) => String(t).trim()).filter(Boolean)
+      : String(tags || "")
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean);
+    const existing = db.prepare("SELECT id FROM knowledge_notes WHERE id = ?").get(noteId);
+    if (existing) {
+      db.prepare(`
+        UPDATE knowledge_notes
+        SET scope = ?, project_id = ?, title = ?, tags_json = ?, content = ?, author = ?, updated_at = ?
+        WHERE id = ?
+      `).run(normalizedScope, resolvedProjectId, title, JSON.stringify(cleanTags), content, author, ts, noteId);
+    } else {
+      db.prepare(`
+        INSERT INTO knowledge_notes (id, scope, project_id, title, tags_json, content, author, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(noteId, normalizedScope, resolvedProjectId, title, JSON.stringify(cleanTags), content, author, ts, ts);
+    }
+    return mapKnowledgeNote(db.prepare("SELECT * FROM knowledge_notes WHERE id = ?").get(noteId));
+  }
+
+  function listKnowledgeNotes({ scope = null, projectId = null, query = null } = {}) {
+    const clauses = [];
+    const params = [];
+    if (scope === "global") {
+      clauses.push("scope = 'global'");
+    } else if (scope === "project" && projectId) {
+      clauses.push("scope = 'project' AND project_id = ?");
+      params.push(projectId);
+    } else if (projectId) {
+      clauses.push("(scope = 'global' OR project_id = ?)");
+      params.push(projectId);
+    }
+    if (query && String(query).trim()) {
+      const q = `%${String(query).trim().toLowerCase()}%`;
+      clauses.push("(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(tags_json) LIKE ?)");
+      params.push(q, q, q);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    return db
+      .prepare(`SELECT * FROM knowledge_notes ${where} ORDER BY updated_at DESC`)
+      .all(...params)
+      .map(mapKnowledgeNote);
+  }
+
+  function deleteKnowledgeNote(id) {
+    const res = db.prepare("DELETE FROM knowledge_notes WHERE id = ?").run(id);
+    return { id, deleted: res.changes > 0 };
+  }
+
   function close() {
     db.close();
   }
@@ -539,6 +931,7 @@ export function createHubStore(dbPath = ":memory:") {
     upsertProject,
     archiveProject,
     setProjectAutoMerge,
+    setProjectWeeklyInclusion,
     updateProjectCoordinatorContext,
     getProject,
     listProjects,
@@ -562,6 +955,20 @@ export function createHubStore(dbPath = ":memory:") {
     listUsageSince,
     upsertMachine,
     listMachines,
+    claimIssue,
+    releaseIssueClaim,
+    listIssueClaims,
+    recordLibrarySync,
+    listLibrarySyncs,
+    recordStatusEvent,
+    listStatusEvents,
+    createWeeklyDraft,
+    getWeeklyDraft,
+    updateWeeklyDraft,
+    listWeeklyDrafts,
+    upsertKnowledgeNote,
+    listKnowledgeNotes,
+    deleteKnowledgeNote,
     close,
   };
 }
@@ -631,5 +1038,69 @@ function mapApproval(row) {
     decisionNote: row.decision_note,
     createdAt: row.created_at,
     resolvedAt: row.resolved_at,
+  };
+}
+
+function mapIssueClaim(row) {
+  return {
+    projectId: row.project_id,
+    issueNumber: row.issue_number,
+    laneId: row.lane_id,
+    claimant: row.claimant,
+    issueType: row.issue_type,
+    priority: row.priority,
+    laneTag: row.lane_tag,
+    claimedAt: row.claimed_at,
+    releasedAt: row.released_at,
+    active: !row.released_at,
+  };
+}
+
+function mapStatusEvent(row) {
+  return {
+    id: row.id,
+    idempotencyKey: row.idempotency_key,
+    projectId: row.project_id,
+    laneId: row.lane_id,
+    issueNumber: row.issue_number,
+    eventDate: row.event_date,
+    stoplight: row.stoplight,
+    headline: row.headline,
+    outcome: row.outcome,
+    stageLabel: row.stage_label,
+    createdAt: row.created_at,
+  };
+}
+
+function mapWeeklyDraft(row) {
+  return {
+    id: row.id,
+    startDate: row.start_date,
+    endDate: row.end_date,
+    status: row.status,
+    candidates: JSON.parse(row.candidates_json || "[]"),
+    selectedIndices: JSON.parse(row.selected_indices_json || "[]"),
+    approvedHighlights: JSON.parse(row.approved_highlights_json || "[]"),
+    introLine: row.intro_line,
+    signoffMode: row.signoff_mode,
+    emailMarkdown: row.email_markdown,
+    emailHtml: row.email_html,
+    monthlyNarratives: JSON.parse(row.monthly_narratives_json || "[]"),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapKnowledgeNote(row) {
+  return {
+    id: row.id,
+    scope: row.scope,
+    projectId: row.project_id,
+    title: row.title,
+    tags: JSON.parse(row.tags_json || "[]"),
+    content: row.content,
+    author: row.author,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
