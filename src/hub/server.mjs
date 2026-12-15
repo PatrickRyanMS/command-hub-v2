@@ -129,13 +129,23 @@ export function createHubServer({ store, registry, runner, issueService = null, 
       const projects = allProjects.filter((p) => !p.archived);
       const archivedProjects = allProjects.filter((p) => p.archived);
       const activeProjectId = projectId || "__hub__";
+      const projectIssues = issueService ? await issueService.listForProjects(projects) : {};
+      // Auto state recovery: reconcile any idle zero-diff lanes whose GitHub issue is already closed.
+      if (runner?.reconcileClosedIssueLanes) {
+        for (const p of projects) {
+          const info = projectIssues[p.id];
+          if (info && !info.error && Array.isArray(info.issues)) {
+            const openNums = new Set(info.issues.map((iss) => iss.number));
+            await runner.reconcileClosedIssueLanes(p.id, openNums).catch(() => {});
+          }
+        }
+      }
       const lanes = store.listLanes(null)
         .filter((lane) => lane.stage !== "done")
         .map((lane) => ({
           ...lane,
           events: store.listLaneEvents(lane.id, 12),
         }));
-      const projectIssues = issueService ? await issueService.listForProjects(projects) : {};
       const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
       const now = new Date();
       return sendJson(res, 200, {

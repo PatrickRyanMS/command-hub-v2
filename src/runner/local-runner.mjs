@@ -61,6 +61,7 @@ export function createLocalRunner({
 }) {
   const pendingApprovalWaiters = new Map();
   const allowedUrlHosts = new Set();
+  const hydratedCoordinatorSessions = new Set();
 
   function normalizeHost(raw) {
     if (typeof raw !== "string" || !raw.trim()) return null;
@@ -741,6 +742,51 @@ export function createLocalRunner({
     return { lane: store.getLane(lane.id), returnedToBuild: true };
   }
 
+  async function completeLaneAsResolved(laneId, reason = "Resolved without code changes.") {
+    const lane = store.getLane(laneId);
+    if (!lane || lane.stage === "done") return lane;
+    await adapter.stopLaneProcess(lane.id).catch(() => {});
+    const project = store.getProject(lane.projectId);
+    if (project?.localPath && lane.worktreePath) {
+      await removeLaneWorktree({ repoPath: project.localPath, worktreePath: lane.worktreePath }).catch(() => {});
+    }
+    store.releaseIssueClaim({ laneId: lane.id });
+    const resolved = store.updateLane(lane.id, { stage: "done", status: "idle", worktreePath: null });
+    store.addLaneEvent({
+      laneId: lane.id,
+      kind: "lane.resolved",
+      summary: reason,
+    });
+    broadcast("lane.updated", resolved);
+    return resolved;
+  }
+
+  async function reconcileClosedIssueLanes(projectId, openIssueNumbers) {
+    if (!openIssueNumbers || !(openIssueNumbers instanceof Set)) return [];
+    const recovered = [];
+    for (const lane of store.listLanes(projectId)) {
+      if (lane.stage === "done" || !lane.issueNumber || lane.status === "running") continue;
+      if (!openIssueNumbers.has(lane.issueNumber)) {
+        const events = store.listLaneEvents(lane.id, 10);
+        const lastEvt = events[events.length - 1];
+        // Auto-recover idle lanes whose GitHub issue is already closed (e.g. verified 0-diff or superseded)
+        if (lastEvt?.kind === "lane.no_changes" || lane.status === "idle" || lane.status === "stopped") {
+          const diff = lane.worktreePath
+            ? await getWorktreeDiff(lane.worktreePath).catch(() => ({ changedFiles: [] }))
+            : { changedFiles: [] };
+          if (diff.changedFiles.length === 0) {
+            await completeLaneAsResolved(
+              lane.id,
+              `Auto-recovered: GitHub issue #${lane.issueNumber} is already closed with 0 uncommitted changes.`,
+            );
+            recovered.push(lane.id);
+          }
+        }
+      }
+    }
+    return recovered;
+  }
+
   async function discardLane(laneId) {
     const lane = store.getLane(laneId);
     if (!lane) throw new Error(`Unknown lane "${laneId}".`);
@@ -819,6 +865,7 @@ export function createLocalRunner({
 
   async function restartProjectCoordinator(projectId) {
     const key = projectId === "__hub__" ? "coordinator-__hub__" : `coordinator-${projectId}`;
+    hydratedCoordinatorSessions.delete(key);
     const stopResult = await adapter.stopLaneProcess(key);
     if (projectId !== "__hub__") {
       const updated = store.updateProjectCoordinatorContext(projectId, { tokens: 0, limit: 983040, percent: 0 });
@@ -1138,7 +1185,18 @@ export function createLocalRunner({
         },
         handler: async (args) => {
           if (!issueService) return { closed: false, error: "GitHub issue service not configured" };
-          return issueService.closeIssue(project.repo, args.issueNumber, args.comment || "");
+          const res = await issueService.closeIssue(project.repo, args.issueNumber, args.comment || "");
+          if (res?.closed) {
+            for (const l of store.listLanes(project.id)) {
+              if (l.stage !== "done" && l.issueNumber === Number(args.issueNumber) && l.status !== "running") {
+                await completeLaneAsResolved(
+                  l.id,
+                  `Closed #${args.issueNumber} on GitHub (${args.comment || "resolved"}) — worktree cleaned up.`,
+                );
+              }
+            }
+          }
+          return res;
         },
       },
     ];
@@ -1412,6 +1470,19 @@ export function createLocalRunner({
         handler: async (args) => requestShipApproval(args),
       },
       {
+        name: "hub_complete_lane",
+        description: "Cleanly complete and archive a verified zero-diff or already-resolved lane (cleans up its worktree and dehydrates it off the canvas without asking the operator to delete it manually).",
+        parameters: {
+          type: "object",
+          properties: {
+            laneId: { type: "string", description: "Lane ID to mark resolved and archive" },
+            reason: { type: "string", description: "Concise reason (e.g. 'Already fixed on main; 269/269 tests pass')" },
+          },
+          required: ["laneId", "reason"],
+        },
+        handler: async (args) => completeLaneAsResolved(args.laneId, args.reason),
+      },
+      {
         name: "hub_get_lane_diff",
         description: "Inspect the current git status and diff of a worker lane's isolated worktree.",
         parameters: {
@@ -1508,7 +1579,50 @@ export function createLocalRunner({
           .join("\n")
       : "- None active";
 
-    const systemGuidance = isHub
+    const coordKey = isHub ? "coordinator-__hub__" : `coordinator-${project.id}`;
+    const needsRecovery = !hydratedCoordinatorSessions.has(coordKey);
+    let recoverySection = "";
+    if (needsRecovery) {
+      const priorMsgs = (isHub ? store.listHubMessages(17) : store.listCoordinatorMessages(project.id, 17))
+        .filter((m) => m.id !== userMsg.id)
+        .slice(-16);
+      const notes = store.listKnowledgeNotes(isHub ? {} : { projectId: project.id }).slice(0, 12);
+      const recentStatus = isHub
+        ? store.listStatusEvents({ limit: 10 })
+        : store.listStatusEvents({ projectId: project.id, limit: 10 });
+
+      const parts = [];
+      if (priorMsgs.length) {
+        const transcript = priorMsgs
+          .map((m) => `[${m.role === "user" ? "Operator" : m.model || "Coordinator"}]: ${String(m.content || "").trim()}`)
+          .join("\n\n")
+          .slice(-8192);
+        parts.push(`Prior Coordinator Conversation (recovered after restart):\n${transcript}`);
+      }
+      if (notes.length) {
+        const noteText = notes
+          .map((n) => `- [${n.scope}] ${n.title}: ${String(n.content || "").trim()}`)
+          .join("\n")
+          .slice(0, 4096);
+        parts.push(`Shared Knowledge Notes:\n${noteText}`);
+      }
+      if (recentStatus.length) {
+        const statusText = recentStatus
+          .map((e) => `- ${e.eventDate} (${e.stageLabel}): ${e.outcome || e.headline}`)
+          .join("\n")
+          .slice(0, 2048);
+        parts.push(`Recent Shipped / Status Milestones:\n${statusText}`);
+      }
+      if (parts.length) {
+        recoverySection = [
+          "--- SESSION RECOVERY HANDOFF (auto-injected once after server/session restart) ---",
+          ...parts,
+          "--- END SESSION RECOVERY HANDOFF ---",
+        ].join("\n\n");
+      }
+    }
+
+    const systemGuidance = (isHub
       ? [
           "You are the Command Hub v2 Hub Coordinator (above all projects).",
           "You coordinate cross-project tooling/docs, supervise project coordinator context restarts, and answer portfolio questions.",
@@ -1516,7 +1630,8 @@ export function createLocalRunner({
           "Be concise and practical.",
           `Active lanes across projects:\n${laneSummary}`,
           `Pending Needs-You queue items: ${pendingApprovals.length}`,
-        ].join("\n")
+          recoverySection,
+        ]
       : [
           `You are the Command Hub v2 Project Coordinator for "${project.name}" (${project.repo}).`,
           "You plan, brainstorm, and coordinate workers in isolated Git worktrees using your Hub tools when directed.",
@@ -1526,10 +1641,11 @@ export function createLocalRunner({
           "Be concise and practical.",
           `Current lanes:\n${laneSummary}`,
           `Pending Needs-You queue items: ${pendingApprovals.length}`,
-        ].join("\n");
+          recoverySection,
+        ]).filter(Boolean).join("\n");
 
     const turn = await adapter.runTurn({
-      laneId: isHub ? "coordinator-__hub__" : `coordinator-${project.id}`,
+      laneId: coordKey,
       worktreePath: isHub ? undefined : project.localPath,
       model: coord.model.id,
       role: "coordinator",
@@ -1548,6 +1664,7 @@ export function createLocalRunner({
         }
       },
     });
+    hydratedCoordinatorSessions.add(coordKey);
 
     if (!isHub && turn.hostContext?.currentTokens >= 0 && turn.hostContext?.tokenLimit > 0) {
       const pct = Math.round((turn.hostContext.currentTokens / turn.hostContext.tokenLimit) * 10000) / 100;
@@ -1582,6 +1699,8 @@ export function createLocalRunner({
     checkpointAndRestartLane,
     stopLane,
     discardLane,
+    completeLaneAsResolved,
+    reconcileClosedIssueLanes,
     shipLane,
     requestShipApproval,
     resolveShipDecision,

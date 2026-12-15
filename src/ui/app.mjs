@@ -120,21 +120,54 @@ function contextColor(pct) {
   return "#54B054";
 }
 
+const FLUENT_STATUS_ICONS = {
+  working: {
+    label: "Working",
+    bg: "#54B054",
+    fg: "#071709",
+    scale: 0.60,
+    dx: 0.5, // optical centering for right-pointing triangle
+    path: "M17.22 8.68a1.5 1.5 0 0 1 0 2.63l-10 5.5A1.5 1.5 0 0 1 5 15.5v-11A1.5 1.5 0 0 1 7.22 3.2z",
+  },
+  needs_you: {
+    label: "Needs You",
+    bg: "#2EC4B6",
+    fg: "#051918",
+    scale: 0.62,
+    dx: 0,
+    path: "M2.47 12.25a5.16 5.16 0 0 1 9.42-4.2l1.22 2.75 1.67 1.62c.38.37.27 1-.22 1.22l-9.73 4.33a.75.75 0 0 1-1.05-.65L3.68 15zm6.36 5.09a1.49 1.49 0 0 0 2.68-1.2zm3.26-12.61a.5.5 0 0 1 .69-.14 6.2 6.2 0 0 1 2.91 4.91.5.5 0 1 1-1 0q0-.2-.02-.39a5.2 5.2 0 0 0-2.45-3.69.5.5 0 0 1-.13-.7m.49-2.49a.5.5 0 0 1 .68-.16c2.46 1.5 4.58 3.8 4.74 7.9a.5.5 0 0 1-1 .04c-.14-3.68-2-5.7-4.26-7.09a.5.5 0 0 1-.16-.69",
+  },
+  blocked: {
+    label: "Blocked",
+    bg: "#F47067",
+    fg: "#1E0607",
+    scale: 0.64,
+    dx: 0,
+    path: "M10 2a3 3 0 0 0-3 3c0 2.23.79 5.2 1.22 6.69.24.79.97 1.31 1.78 1.31s1.54-.52 1.78-1.31C12.2 10.2 13 7.25 13 5a3 3 0 0 0-3-3m0 12a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
+  },
+  idle: {
+    label: "Idle",
+    bg: "#383838",
+    fg: "#F3F3F3",
+    scale: 0.50,
+    dx: 0,
+    path: "M5 2a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2h2a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm8 0a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2h2a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2z",
+  },
+};
+
 function renderOrbitBadge(cx, cy, r, kind) {
-  // Cleanly orbits OUTSIDE the ring (r + 13px) so it NEVER overlaps the ring or context arc!
-  const angle = -Math.PI / 4; // top-right outside perimeter
-  const bx = cx + Math.cos(angle) * (r + 13);
-  const by = cy + Math.sin(angle) * (r + 13);
-  if (kind === "needs_you") {
-    return `<g aria-label="Needs You"><circle cx="${bx}" cy="${by}" r="9" fill="#0D2F30" stroke="#2EC4B6" stroke-width="1.6"/><text x="${bx}" y="${by + 3.5}" text-anchor="middle" fill="#70ECE0" font-size="11" font-weight="700">!</text></g>`;
-  }
-  if (kind === "working") {
-    return `<g aria-label="Working"><polygon points="${bx},${by - 8} ${bx + 8},${by} ${bx},${by + 8} ${bx - 8},${by}" fill="#102B14" stroke="#54B054" stroke-width="1.6"/></g>`;
-  }
-  if (kind === "blocked") {
-    return `<g aria-label="Blocked"><polygon points="${bx - 4},${by - 8} ${bx + 4},${by - 8} ${bx + 8},${by - 4} ${bx + 8},${by + 4} ${bx + 4},${by + 8} ${bx - 4},${by + 8} ${bx - 8},${by + 4} ${bx - 8},${by - 4}" fill="#3A1416" stroke="#F47067" stroke-width="1.6"/></g>`;
-  }
-  return `<g aria-label="Idle"><polygon points="${bx},${by - 6} ${bx + 6},${by + 5} ${bx - 6},${by + 5}" fill="#222222" stroke="#666666" stroke-width="1.4"/></g>`;
+  // Fluent 2 Persona presence badge pinned onto the pointy-top hexagon's upper-right vertex (-30 deg),
+  // with per-icon optical scale & centering so all 4 states match visually.
+  const angle = -Math.PI / 6;
+  const bx = cx + Math.cos(angle) * r;
+  const by = cy + Math.sin(angle) * r;
+  const spec = FLUENT_STATUS_ICONS[kind] || FLUENT_STATUS_ICONS.idle;
+  const s = spec.scale || 0.55;
+  const offset = -(10 * s);
+  return `<g aria-label="${spec.label}" transform="translate(${bx.toFixed(1)}, ${by.toFixed(1)})">
+    <circle cx="0" cy="0" r="13.2" fill="${spec.bg}" stroke="#141414" stroke-width="2.4"/>
+    <g transform="translate(${(offset + (spec.dx || 0)).toFixed(2)}, ${offset.toFixed(2)}) scale(${s})"><path d="${spec.path}" fill="${spec.fg}"/></g>
+  </g>`;
 }
 
 function renderProjectIcon(project, cx, cy) {
@@ -301,33 +334,36 @@ function hydrateLaneRow(laneEl, splineEl, shouldFlow, delayMs = 0) {
   laneEl.dataset.hydrating = "1";
   laneEl.classList.add("hydrating-init");
 
+  // Use normalized pathLength="100" so stroke-dashoffset 100 -> 0 always maps 0% -> 100%
+  // cleanly even if the Bezier curve bends/stretches when a sibling lane arrives.
   const innerSpline = laneEl.querySelector(".lane-agent-spline");
-  if (splineEl && typeof splineEl.getTotalLength === "function") {
-    const len = splineEl.getTotalLength();
+  if (splineEl) {
+    splineEl.setAttribute("pathLength", "100");
     splineEl.classList.remove("spline-flowing", "spline-hydrating");
-    splineEl.style.strokeDasharray = `${len.toFixed(1)}`;
-    splineEl.style.strokeDashoffset = `${len.toFixed(1)}`;
+    splineEl.style.strokeDasharray = "100";
+    splineEl.style.strokeDashoffset = "100";
   }
-  if (innerSpline && typeof innerSpline.getTotalLength === "function") {
-    const len = innerSpline.getTotalLength();
+  if (innerSpline) {
+    innerSpline.setAttribute("pathLength", "100");
     innerSpline.classList.remove("spline-flowing");
-    innerSpline.style.strokeDasharray = `${len.toFixed(1)}`;
-    innerSpline.style.strokeDashoffset = `${len.toFixed(1)}`;
+    innerSpline.style.strokeDasharray = "100";
+    innerSpline.style.strokeDashoffset = "100";
   }
 
-  // Force initial pre-hydration layout before launching the 6-beat left-to-right reveal
-  laneEl.getBoundingClientRect();
   const launchReveal = () => {
     if (laneEl.dataset.dehydrating === "1") return;
     requestAnimationFrame(() => {
-      if (splineEl) {
-        splineEl.classList.add("spline-hydrating");
-        splineEl.style.strokeDashoffset = "0";
-      }
-      laneEl.classList.remove("hydrating-init");
-      if (innerSpline) {
-        innerSpline.style.strokeDashoffset = "0";
-      }
+      requestAnimationFrame(() => {
+        if (laneEl.dataset.dehydrating === "1") return;
+        if (splineEl) {
+          splineEl.classList.add("spline-hydrating");
+          splineEl.style.strokeDashoffset = "0";
+        }
+        laneEl.classList.remove("hydrating-init");
+        if (innerSpline) {
+          innerSpline.style.strokeDashoffset = "0";
+        }
+      });
     });
   };
   if (delayMs > 0) {
@@ -341,11 +377,13 @@ function hydrateLaneRow(laneEl, splineEl, shouldFlow, delayMs = 0) {
     if (laneEl.dataset.dehydrating === "1") return;
     if (splineEl) {
       splineEl.classList.remove("spline-hydrating");
+      splineEl.removeAttribute("pathLength");
       splineEl.style.strokeDasharray = "";
       splineEl.style.strokeDashoffset = "";
       if (shouldFlow) splineEl.classList.add("spline-flowing");
     }
     if (innerSpline) {
+      innerSpline.removeAttribute("pathLength");
       innerSpline.style.strokeDasharray = "";
       innerSpline.style.strokeDashoffset = "";
       if (shouldFlow) innerSpline.classList.add("spline-flowing");
@@ -361,37 +399,40 @@ function dehydrateLaneRow(laneEl, splineEl) {
   const laneId = laneEl.dataset.laneKey;
   splineCurrentY.delete(laneId);
 
-  // Beat 3: prepare inner Ring -> Agent spline for right-to-left retraction
+  // Beat 3: prepare inner Ring -> Agent spline for right-to-left retraction (normalized pathLength=100)
   const innerSpline = laneEl.querySelector(".lane-agent-spline");
-  if (innerSpline && typeof innerSpline.getTotalLength === "function") {
-    const len = innerSpline.getTotalLength();
+  if (innerSpline) {
+    innerSpline.setAttribute("pathLength", "100");
     innerSpline.classList.remove("spline-flowing");
-    innerSpline.style.strokeDasharray = `${len.toFixed(1)}`;
+    innerSpline.style.strokeDasharray = "100";
     innerSpline.style.strokeDashoffset = "0";
-    innerSpline.getBoundingClientRect();
-    innerSpline.style.strokeDashoffset = `${len.toFixed(1)}`;
-    innerSpline.style.opacity = "0";
   }
 
-  // Beats 1, 2, 4, 5: trigger CSS card text fade -> card scaleX(0) -> ring text fade -> ring scale(0.01)
-  laneEl.classList.add("dehydrating");
-
-  // Beat 6: retract Coordinator -> Ring Bezier spline smoothly back into the Coordinator
-  if (splineEl && typeof splineEl.getTotalLength === "function") {
-    const len = splineEl.getTotalLength();
+  // Beat 6: prepare outer Coordinator -> Ring Bezier spline for smooth retraction
+  if (splineEl) {
+    splineEl.setAttribute("pathLength", "100");
     splineEl.classList.remove("spline-flowing", "spline-hydrating");
     splineEl.classList.add("spline-retracting");
-    splineEl.style.strokeDasharray = `${len.toFixed(1)}`;
+    splineEl.style.strokeDasharray = "100";
     splineEl.style.strokeDashoffset = "0";
-    splineEl.getBoundingClientRect();
-    splineEl.style.strokeDashoffset = `${len.toFixed(1)}`;
-    splineEl.style.opacity = "0";
   }
+
+  requestAnimationFrame(() => {
+    laneEl.classList.add("dehydrating");
+    if (innerSpline) {
+      innerSpline.style.strokeDashoffset = "100";
+      innerSpline.style.opacity = "0";
+    }
+    if (splineEl) {
+      splineEl.style.strokeDashoffset = "100";
+      splineEl.style.opacity = "0";
+    }
+  });
 
   setTimeout(() => {
     laneEl.remove();
     splineEl?.remove();
-  }, 960);
+  }, 980);
 }
 
 function renderProjectTopology(project) {
@@ -459,7 +500,7 @@ function renderProjectTopology(project) {
     <polygon points="${hexPoints(coordX, coordY, 46)}" fill="#1E1E1E" stroke="${coordActivelyWorking ? coordPulseColor : pState.color}" stroke-width="2.5" stroke-linejoin="round"/>
     ${pct > 0 ? `<circle cx="${coordX}" cy="${coordY}" r="30" fill="none" stroke="${contextColor(pct)}" stroke-width="3.5" stroke-dasharray="${((pct / 100) * 2 * Math.PI * 30).toFixed(1)} ${(2 * Math.PI * 30).toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${coordX} ${coordY})"/>` : ""}
     ${renderProjectIcon(project, coordX, coordY)}
-    ${renderOrbitBadge(coordX, coordY, 44, pState.kind)}
+    ${renderOrbitBadge(coordX, coordY, 46, state.chatPending && pState.kind === "idle" ? "working" : pState.kind)}
     <text x="${coordX}" y="${coordY + 64}" text-anchor="middle" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(project.shortName || project.name)}</text>
     <text x="${coordX}" y="${coordY + 80}" text-anchor="middle" fill="${coordActivelyWorking ? "#77B7F7" : "#949494"}" font-size="11">${coordActivelyWorking ? "Working…" : hasRunningDelegatedChild && state.chatPending ? "Waiting on agent…" : "Project Coordinator"}</text>
   `;
@@ -504,6 +545,7 @@ function renderProjectTopology(project) {
   }
 
   // Keyed reconciliation: reuse existing <g data-lane-key> nodes and animate BOTH rows and splines in lockstep!
+  let newLaneIndex = 0;
   for (const row of laneRows) {
     const l = row.lane;
     const isResearch = l.activeRole === "research";
@@ -592,11 +634,12 @@ function renderProjectTopology(project) {
                   : `Idle · ${l.branch || "worktree"}`;
     const statusColor = isRunning ? (isTriage ? "#FCE181" : isResearch ? "#C4B5FD" : "#8CE08C") : pendingApr ? "#70ECE0" : blocked || isFailed ? "#FF9F99" : isNoChanges || age.stale ? "#FCE181" : hasCompleted ? "#8CE08C" : "#949494";
 
-    // Keep inner .lane-agent-spline AND .lane-card-pulse-layer persistent so CSS animations NEVER reset on %/timer refreshes!
+    // Keep inner .lane-agent-spline, .lane-card-pulse-layer, AND .lane-phase-wave persistent so CSS animations NEVER reset on %/timer refreshes!
     let innerSpline = g.querySelector(".lane-agent-spline");
     let cardPulseLayer = g.querySelector(".lane-card-pulse-layer");
     let contentGroup = g.querySelector(".lane-row-content");
-    if (!innerSpline || !cardPulseLayer || !contentGroup) {
+    let phaseWaveEl = g.querySelector(".lane-phase-wave");
+    if (!innerSpline || !cardPulseLayer || !contentGroup || !phaseWaveEl) {
       g.innerHTML = "";
       innerSpline = document.createElementNS(SVG_NS, "path");
       innerSpline.setAttribute("class", "lane-agent-spline");
@@ -606,9 +649,17 @@ function renderProjectTopology(project) {
       cardPulseLayer.setAttribute("class", "lane-card-pulse-layer");
       contentGroup = document.createElementNS(SVG_NS, "g");
       contentGroup.setAttribute("class", "lane-row-content");
+      phaseWaveEl = document.createElementNS(SVG_NS, "text");
+      phaseWaveEl.setAttribute("class", "lane-issue-text lane-phase-wave");
+      phaseWaveEl.setAttribute("x", String(issueX));
+      phaseWaveEl.setAttribute("y", "63");
+      phaseWaveEl.setAttribute("text-anchor", "middle");
+      phaseWaveEl.setAttribute("font-size", "10.5");
+      phaseWaveEl.setAttribute("font-weight", "600");
       g.appendChild(innerSpline);
       g.appendChild(cardPulseLayer);
       g.appendChild(contentGroup);
+      g.appendChild(phaseWaveEl);
     }
     const isHydrating = g.dataset.hydrating === "1";
     innerSpline.setAttribute("d", `M ${issueX + 32} 0 L ${agentX} 0`);
@@ -632,6 +683,24 @@ function renderProjectTopology(project) {
         : "";
     }
 
+    const phaseLabel = row.pipeline.labels[row.stepIdx] || "";
+    const phaseColor = isTriage ? "#FCE181" : isResearch ? "#C4B5FD" : isRunning && !pendingApr ? "#8CE08C" : "#949494";
+    const phaseWaveKey = `${phaseLabel}:${isRunning && !pendingApr}:${phaseColor}`;
+    if (phaseWaveEl.dataset.waveKey !== phaseWaveKey) {
+      phaseWaveEl.dataset.waveKey = phaseWaveKey;
+      phaseWaveEl.setAttribute("fill", phaseColor);
+      if (isRunning && !pendingApr && phaseLabel) {
+        phaseWaveEl.innerHTML = [...phaseLabel]
+          .map(
+            (ch, idx) =>
+              `<tspan class="phase-char" style="animation-delay:${(idx * 0.12).toFixed(2)}s">${escapeHtml(ch)}</tspan>`,
+          )
+          .join("");
+      } else {
+        phaseWaveEl.textContent = phaseLabel;
+      }
+    }
+
     // Do NOT replace contentGroup.innerHTML mid-hydration (that would recreate elements at opacity:1 / scaleX(1) and skip the 6-beat reveal!)
     if (!isHydrating) {
       contentGroup.innerHTML = `
@@ -639,7 +708,6 @@ function renderProjectTopology(project) {
           ${renderSegmentedIssueRing(issueX, 0, l.stage, row.stepIdx, blocked, Boolean(pendingApr), row.pipeline)}
         </g>
         <text class="lane-issue-text" x="${issueX}" y="48" text-anchor="middle" fill="#F3F3F3" font-size="11.5" font-weight="700">${l.issueNumber ? `#${l.issueNumber} ` : ""}${escapeHtml(shortTitle)}</text>
-        <text class="lane-issue-text" x="${issueX}" y="63" text-anchor="middle" fill="${isTriage ? "#FCE181" : isResearch ? "#C4B5FD" : "#949494"}" font-size="10.5">${escapeHtml(row.pipeline.labels[row.stepIdx] || "")}</text>
         <g class="lane-agent-card">
           <rect class="lane-card-shell" x="${agentX}" y="-28" width="410" height="56" rx="8" fill="#1E1E1E" stroke="${pendingApr ? "#2EC4B6" : blocked ? "#F47067" : isTriage ? "#F2B84B" : isResearch ? "#A78BFA" : isRunning ? "#54B054" : age.stale ? "#F2B84B" : "#2D2D2D"}" stroke-width="${isRunning ? 1.8 : 1.4}"/>
           <g class="lane-card-content">
@@ -660,7 +728,9 @@ function renderProjectTopology(project) {
     }
 
     if (isNew) {
-      hydrateLaneRow(g, pathEl, isRunning && !pendingApr, state.pendingHydrateDelayMs || 0);
+      const staggerDelay = (state.pendingHydrateDelayMs || 0) + newLaneIndex * 130;
+      newLaneIndex += 1;
+      hydrateLaneRow(g, pathEl, isRunning && !pendingApr, staggerDelay);
     }
   }
 }
@@ -1255,6 +1325,7 @@ function fitGraphToViewport({ animate = true } = {}) {
 
 let lastRenderedLaneCount = -1;
 let recenterTimer = null;
+let fitDebounceTimer = null;
 function renderAll() {
   renderBreadcrumbAndToolbar();
   const visibleCount = state.activeProjectId === "__hub__"
@@ -1262,19 +1333,22 @@ function renderAll() {
     : state.lanes.filter((l) => l.projectId === state.activeProjectId).length;
   const isInitialFit = state.needsFit;
   const expandingFromEmpty = !isInitialFit && lastRenderedLaneCount === 0 && visibleCount > 0;
+  const addingMoreLanes = !isInitialFit && lastRenderedLaneCount > 0 && visibleCount > lastRenderedLaneCount;
   const emptyingToZero = !isInitialFit && lastRenderedLaneCount > 0 && visibleCount === 0;
 
-  // When transitioning 0 -> >0 lanes, hold new lane hydration until the Coordinator glides left smoothly.
-  state.pendingHydrateDelayMs = expandingFromEmpty ? 280 : 0;
+  // Wait for the Coordinator/camera glide to settle before hydrating new lanes (cascading +130ms each).
+  state.pendingHydrateDelayMs = expandingFromEmpty ? 360 : addingMoreLanes ? 200 : 0;
   renderTopology();
   state.pendingHydrateDelayMs = 0;
 
   if (isInitialFit) {
     clearTimeout(recenterTimer);
+    clearTimeout(fitDebounceTimer);
     lastRenderedLaneCount = visibleCount;
     fitGraphToViewport({ animate: false });
   } else if (emptyingToZero) {
     clearTimeout(recenterTimer);
+    clearTimeout(fitDebounceTimer);
     lastRenderedLaneCount = visibleCount;
     // Let the last lane finish dehydrating before smoothly gliding the Coordinator back to center.
     recenterTimer = setTimeout(() => {
@@ -1283,8 +1357,13 @@ function renderAll() {
     }, 980);
   } else if (visibleCount !== lastRenderedLaneCount) {
     clearTimeout(recenterTimer);
+    clearTimeout(fitDebounceTimer);
     lastRenderedLaneCount = visibleCount;
-    fitGraphToViewport({ animate: true });
+    // Debounce rapid multi-lane bursts (e.g. 6 parallel dispatches) into ONE smooth camera glide.
+    fitDebounceTimer = setTimeout(() => {
+      fitDebounceTimer = null;
+      fitGraphToViewport({ animate: true });
+    }, 160);
   }
   renderActionDock();
   renderTelemetry();

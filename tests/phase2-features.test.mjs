@@ -320,4 +320,56 @@ describe("Phase 2 — Issue Spine, Capability Library, Weekly Updates & Knowledg
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("auto-injects prior Coordinator transcript, knowledge notes, and status events once after a server restart", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chv2-p2-recover-"));
+    const registry = loadModelRoutingConfig();
+    const store = createHubStore(":memory:");
+    store.upsertProject({
+      id: "hub-world",
+      name: "hub-world",
+      repo: "PatrickRyanMS/hub-world",
+      localPath: tmp,
+      category: "work",
+    });
+    store.addCoordinatorMessage({ projectId: "hub-world", role: "user", content: "We pivoted to Babylon Lite + Tauri." });
+    store.addCoordinatorMessage({ projectId: "hub-world", role: "assistant", content: "Understood — ADR-001 recorded.", model: "gemini-4-neon" });
+    store.upsertKnowledgeNote({ scope: "project", projectId: "hub-world", title: "ADR-001", content: "Use Babylon Lite renderer shell." });
+    store.recordStatusEvent({
+      idempotencyKey: "sev-recover-1",
+      projectId: "hub-world",
+      headline: "Shipped Babylon Lite Renderer Shell",
+      outcome: "Shipped Babylon Lite Renderer Shell.",
+    });
+
+    const capturedGuidance = [];
+    const fakeAdapter = {
+      name: "fake-sdk",
+      async runTurn({ systemGuidance }) {
+        capturedGuidance.push(systemGuidance);
+        return { text: "Recovered and ready.", usage: { inputTokens: 100, outputTokens: 20 } };
+      },
+      async stopLaneProcess() {
+        return { confirmed: true };
+      },
+    };
+    const runner = createLocalRunner({ store, registry, adapter: fakeAdapter, worktreesRoot: join(tmp, ".wt") });
+    try {
+      // First turn after restart must include the recovery handoff
+      await runner.sendCoordinatorMessage({ projectId: "hub-world", content: "What did we decide?" });
+      assert.equal(capturedGuidance.length, 1);
+      assert.match(capturedGuidance[0], /SESSION RECOVERY HANDOFF/);
+      assert.match(capturedGuidance[0], /Babylon Lite \+ Tauri/);
+      assert.match(capturedGuidance[0], /ADR-001/);
+      assert.match(capturedGuidance[0], /Shipped Babylon Lite Renderer Shell/);
+
+      // Second turn in the same live session must NOT duplicate the recovery handoff
+      await runner.sendCoordinatorMessage({ projectId: "hub-world", content: "Next step?" });
+      assert.equal(capturedGuidance.length, 2);
+      assert.doesNotMatch(capturedGuidance[1], /SESSION RECOVERY HANDOFF/);
+    } finally {
+      store.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

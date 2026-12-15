@@ -437,6 +437,14 @@ html, body {
 .worker-pulse {
   animation: pulse-op 1.1s ease-in-out infinite;
 }
+/* Smooth left-to-right per-letter wave on the active phase label (Build, Review, Read, etc.) */
+.phase-char {
+  animation: phase-char-wave 1.6s ease-in-out infinite;
+}
+@keyframes phase-char-wave {
+  0%, 100% { opacity: 0.28; }
+  45% { opacity: 1; }
+}
 
 .canvas-controls {
   position: absolute;
