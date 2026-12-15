@@ -1021,7 +1021,7 @@ function renderActionDock() {
     const laneLabel = lane
       ? `${lane.issueNumber ? `#${lane.issueNumber} ` : ""}${lane.title}`
       : item.projectId;
-    const cleanCmd = formatDockPreview(item.commandPreview);
+    const cleanCmd = formatDockPreview(item.commandPreview) || (item.kind === "escalation" ? String(item.prompt || "Reached automatic safety cap — inspect findings or ask the Coordinator to escalate.") : "");
     const urlHost = item.kind === "permission" && !item.payload?.shipApproval ? extractDockUrlHost(cleanCmd) : null;
     const card = document.createElement("article");
     card.className = "dock-card";
@@ -1035,9 +1035,13 @@ function renderActionDock() {
           ? `<button type="button" class="btn btn-primary btn-xs" data-dock-action="review-ship" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId)}">Review &amp; Ship</button>`
           : item.kind === "handoff" && item.laneId
             ? `<button type="button" class="btn btn-primary btn-xs" data-dock-action="restart" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId)}">Checkpoint &amp; Restart</button>`
-            : `<button type="button" class="btn btn-primary btn-xs" data-dock-action="approve" data-approval-id="${escapeHtml(item.id)}">Approve</button>
-               ${urlHost ? `<button type="button" class="btn btn-subtle btn-xs" data-dock-action="approve-host" data-approval-id="${escapeHtml(item.id)}" data-url-host="${escapeHtml(urlHost)}" title="Approve all requests to ${escapeHtml(urlHost)}">Approve ${escapeHtml(urlHost)}</button>` : ""}
-               <button type="button" class="btn btn-danger btn-xs" data-dock-action="deny" data-approval-id="${escapeHtml(item.id)}">Deny</button>`
+            : item.kind === "escalation"
+              ? `<button type="button" class="btn btn-primary btn-xs" data-dock-action="inspect-lane" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId || "")}">Inspect Findings</button>
+                 <button type="button" class="btn btn-subtle btn-xs" data-dock-action="ask-coord-escalation" data-approval-id="${escapeHtml(item.id)}" data-lane-id="${escapeHtml(item.laneId || "")}" data-lane-label="${escapeHtml(laneLabel)}">Ask Coordinator</button>
+                 <button type="button" class="btn btn-ghost btn-xs" data-dock-action="deny" data-approval-id="${escapeHtml(item.id)}">Dismiss</button>`
+              : `<button type="button" class="btn btn-primary btn-xs" data-dock-action="approve" data-approval-id="${escapeHtml(item.id)}">Approve</button>
+                 ${urlHost ? `<button type="button" class="btn btn-subtle btn-xs" data-dock-action="approve-host" data-approval-id="${escapeHtml(item.id)}" data-url-host="${escapeHtml(urlHost)}" title="Approve all requests to ${escapeHtml(urlHost)}">Approve ${escapeHtml(urlHost)}</button>` : ""}
+                 <button type="button" class="btn btn-danger btn-xs" data-dock-action="deny" data-approval-id="${escapeHtml(item.id)}">Deny</button>`
         }
       </div>
     `;
@@ -1699,6 +1703,31 @@ $("dock-track").addEventListener("click", async (e) => {
   const laneId = btn.dataset.laneId;
   if (action === "review-ship") {
     return openShipModal(approvalId, laneId);
+  }
+  if (action === "inspect-lane" && laneId) {
+    state.inspectedLaneId = laneId;
+    const lane = state.lanes.find((l) => l.id === laneId);
+    const data = await api(`/api/lanes/${encodeURIComponent(laneId)}/diff`);
+    $("diff-modal-title").textContent = lane ? `${lane.issueNumber ? `#${lane.issueNumber} ` : ""}${lane.title}` : "Worker Evidence & Diff";
+    $("diff-meta").textContent = `${lane?.activeModel || ""} · ${data.branch || "no branch"} · ${data.changedFiles?.length || 0} file(s) changed`;
+    const events = lane?.events || [];
+    $("diff-activity").textContent = events.length
+      ? events.map((ev) => `[${new Date(ev.createdAt).toLocaleTimeString()}] ${ev.summary}`).join("\n")
+      : "No worker turns recorded yet.";
+    $("diff-content").className = "gh-diff";
+    $("diff-content").innerHTML = renderGitHubDiff(data.diff || data.status || "");
+    $("modal-diff").showModal();
+    return;
+  }
+  if (action === "ask-coord-escalation") {
+    const label = btn.dataset.laneLabel || laneId;
+    await api(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
+      method: "POST",
+      body: { status: "answered", decisionNote: "Escalated to Coordinator for diagnosis" },
+    }).catch(() => {});
+    $("chat-input").value = `Lane ${laneId} (${label}) hit the automatic review/escalation cap. Inspect its recent review findings and diff, explain what's blocking it, and recommend whether to escalate to a stronger model, fix, or ship.`;
+    $("chat-form").requestSubmit();
+    return;
   }
   const card = btn.closest(".dock-card");
   if (card) {
