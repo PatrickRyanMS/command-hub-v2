@@ -1334,7 +1334,7 @@ function renderAll() {
   const isInitialFit = state.needsFit;
   const expandingFromEmpty = !isInitialFit && lastRenderedLaneCount === 0 && visibleCount > 0;
   const addingMoreLanes = !isInitialFit && lastRenderedLaneCount > 0 && visibleCount > lastRenderedLaneCount;
-  const emptyingToZero = !isInitialFit && lastRenderedLaneCount > 0 && visibleCount === 0;
+  const shrinkingLanes = !isInitialFit && lastRenderedLaneCount > 0 && visibleCount < lastRenderedLaneCount;
 
   // Wait for the Coordinator/camera glide to settle before hydrating new lanes (cascading +130ms each).
   state.pendingHydrateDelayMs = expandingFromEmpty ? 360 : addingMoreLanes ? 200 : 0;
@@ -1346,11 +1346,11 @@ function renderAll() {
     clearTimeout(fitDebounceTimer);
     lastRenderedLaneCount = visibleCount;
     fitGraphToViewport({ animate: false });
-  } else if (emptyingToZero) {
+  } else if (shrinkingLanes) {
     clearTimeout(recenterTimer);
     clearTimeout(fitDebounceTimer);
     lastRenderedLaneCount = visibleCount;
-    // Let the last lane finish dehydrating before smoothly gliding the Coordinator back to center.
+    // Wait for the dehydrating lane to finish exiting (980ms) before gliding the camera/orchestrator to refit.
     recenterTimer = setTimeout(() => {
       recenterTimer = null;
       fitGraphToViewport({ animate: true });
