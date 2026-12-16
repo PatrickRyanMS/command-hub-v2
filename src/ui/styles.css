@@ -348,6 +348,10 @@ html, body {
 /* Symmetric 6-beat Hydration (Launch) & Dehydration (Exit) choreography:
    Hydrate:   Outer spline -> Ring scale (non-scaling-stroke) -> Ring text fade -> Inner spline -> Card scaleX -> Card text fade
    Dehydrate: Card text fade -> Card scaleX -> Inner spline -> Ring text fade -> Ring scale -> Outer spline */
+.lane-row-group.hydrating-init .lane-ring-arc,
+.lane-row-group.dehydrating .lane-ring-arc {
+  vector-effect: non-scaling-stroke;
+}
 .lane-ring-geometry {
   transform-box: fill-box;
   transform-origin: center center;

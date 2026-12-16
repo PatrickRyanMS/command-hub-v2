@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { buildHandoffNote, evaluateContextReading, verifyHandoffAck } from "../hub/context-guard.mjs";
-import { commitAndMergeWorktree, createLaneWorktree, getWorktreeDiff, isGitRepo, removeLaneWorktree } from "./worktree.mjs";
+import { commitAndMergeWorktree, countUnmergedCommits, createLaneWorktree, getWorktreeDiff, isGitRepo, removeLaneWorktree } from "./worktree.mjs";
 
 export function isReviewApproved(turnText) {
   const text = String(turnText || "").trim();
@@ -79,6 +79,7 @@ export function createLocalRunner({
   const pendingApprovalWaiters = new Map();
   const allowedUrlHosts = new Set();
   const hydratedCoordinatorSessions = new Set();
+  const shipQueueByProject = new Map(); // projectId -> Promise chain (serializes git merge/push per repo)
 
   function normalizeHost(raw) {
     if (typeof raw !== "string" || !raw.trim()) return null;
@@ -363,7 +364,7 @@ export function createLocalRunner({
     broadcast("lane.updated", running);
 
     const shellRule =
-      "Shell discipline: run ONE standalone command per shell call—never chain or pipe commands with ';', '&&', '||', or '|', and never run inline 'node -e' or 'python -c' evals. Verify via standalone 'node --test', 'npm test', 'npm run build', 'git status --short', or repo-local 'scripts/*.mjs'.";
+      "Shell discipline: run ONE standalone command per shell call—never chain or pipe commands with ';', '&&', '||', or '|', and never run inline 'node -e' or 'python -c' evals. Dependencies are already linked when needed—do NOT run 'npm ci' or 'npm install' unless a test explicitly fails with ERR_MODULE_NOT_FOUND. Verify via standalone 'node --test', 'npm test', 'npm run build', 'git status --short', or repo-local 'scripts/*.mjs'.";
     const handoffGuidance = [
       shellRule,
       lane.handoffBody
@@ -509,7 +510,14 @@ export function createLocalRunner({
         await requestShipApproval({
           laneId: lane.id,
           reviewSummary: turnText.slice(0, 600),
-        }).catch(() => {});
+        }).catch((err) => {
+          store.addLaneEvent({
+            laneId: lane.id,
+            kind: "turn.failed",
+            summary: `Auto-ship failed: ${err.message}`,
+          });
+          broadcast("lane.updated", store.getLane(lane.id));
+        });
       } else if (turnText.trim()) {
         const swapRes = transitionLaneStage(lane.id, { action: "bug_fix_swap" });
         if (swapRes.swap) {
@@ -596,6 +604,16 @@ export function createLocalRunner({
   }
 
   async function shipLane(laneId) {
+    const initial = store.getLane(laneId);
+    if (!initial) throw new Error(`Unknown lane "${laneId}".`);
+    const projectId = initial.projectId;
+    const prev = shipQueueByProject.get(projectId) || Promise.resolve();
+    const task = prev.catch(() => {}).then(() => executeShipLane(laneId));
+    shipQueueByProject.set(projectId, task);
+    return task;
+  }
+
+  async function executeShipLane(laneId) {
     const lane = store.getLane(laneId);
     if (!lane) throw new Error(`Unknown lane "${laneId}".`);
     const project = store.getProject(lane.projectId);
@@ -651,10 +669,13 @@ export function createLocalRunner({
     const diff = lane.worktreePath
       ? await getWorktreeDiff(lane.worktreePath).catch(() => ({ changedFiles: [], diff: "" }))
       : { changedFiles: [], diff: "" };
-    if (!diff.changedFiles.length) {
+    const aheadCount = lane.branch
+      ? await countUnmergedCommits(project.localPath, project.defaultBranch || "main", lane.branch)
+      : 0;
+    if (!diff.changedFiles.length && aheadCount === 0) {
       return {
         blocked: true,
-        reason: "Worktree has an empty diff (0 changed files). Return the lane to Build before requesting Ship.",
+        reason: "Worktree has an empty diff (0 changed files and 0 unmerged commits). Return the lane to Build before requesting Ship.",
       };
     }
 

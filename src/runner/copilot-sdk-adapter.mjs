@@ -243,10 +243,17 @@ export function createCopilotSdkAdapter({
               return { kind: "approve-once" };
             }
           }
-          // Auto-reject chained/piped shell commands and inline evals with immediate retry feedback
-          // so workers split them into clean standalone commands instead of interrupting the operator.
+          // Auto-reject speculative `npm ci` when dependencies are already linked or untouched
+          // so workers run `node --test` / `npm test` directly instead of interrupting the operator.
           if (!isReadOnly && request?.kind === "shell") {
             const cmdText = request?.fullCommandText || request?.command || "";
+            if (/^\s*npm\s+ci\b/i.test(cmdText) && existsSync(join(workingDirectory, "node_modules"))) {
+              return {
+                kind: "reject",
+                feedback:
+                  "Dependencies are already linked in node_modules. Do NOT run 'npm ci'—run 'node --test' or 'npm test' directly.",
+              };
+            }
             if (hasShellChainingOrEval(cmdText)) {
               return {
                 kind: "reject",

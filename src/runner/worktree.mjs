@@ -108,6 +108,16 @@ export async function getWorktreeDiff(worktreePath) {
   };
 }
 
+export async function countUnmergedCommits(repoPath, targetBranch = "main", branch = null) {
+  if (!repoPath || !branch || !existsSync(repoPath)) return 0;
+  try {
+    const { stdout } = await runGit(["rev-list", "--count", `${targetBranch}..${branch}`], resolve(repoPath));
+    return Number(stdout.trim()) || 0;
+  } catch {
+    return 0;
+  }
+}
+
 export async function removeLaneWorktree({ repoPath, worktreePath }) {
   if (!worktreePath || !existsSync(worktreePath)) return { removed: false };
   unlinkSharedNodeModules(worktreePath);
@@ -130,12 +140,15 @@ export async function commitAndMergeWorktree({
 }) {
   const absRepo = resolve(repoPath);
   const diff = await getWorktreeDiff(worktreePath);
-  if (!diff.changedFiles.length) {
-    throw new Error("Refusing to ship: worktree has no changed files.");
+  const aheadCount = await countUnmergedCommits(absRepo, targetBranch, branch);
+  if (!diff.changedFiles.length && aheadCount === 0) {
+    throw new Error("Refusing to ship: worktree has no changed files or unmerged commits.");
   }
   const closingTrailer = issueNumber ? `\n\nCloses #${issueNumber}` : "";
-  await runGit(["add", "-A"], worktreePath);
-  await runGit(["commit", "-m", `${commitMessage}${closingTrailer}`], worktreePath);
+  if (diff.changedFiles.length > 0) {
+    await runGit(["add", "-A"], worktreePath);
+    await runGit(["commit", "-m", `${commitMessage}${closingTrailer}`], worktreePath);
+  }
   const { stdout: sha } = await runGit(["rev-parse", "--short", "HEAD"], worktreePath);
 
   // Merge into targetBranch in the main repository checkout

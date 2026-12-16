@@ -63,7 +63,7 @@ describe("Keyed DOM Reconciliation & Animation Contracts", () => {
   it("choreographs symmetric 6-beat lane hydration and dehydration with non-scaling ring stroke", () => {
     assert.match(appSource, /function hydrateLaneRow\(/);
     assert.match(appSource, /function dehydrateLaneRow\(/);
-    assert.match(appSource, /vector-effect="non-scaling-stroke"/);
+    assert.match(cssSource, /vector-effect:\s*non-scaling-stroke/);
     assert.match(cssSource, /\.lane-row-group\.hydrating-init \.lane-ring-geometry\s*\{[^}]*scale\(0\.01\)/);
     assert.match(cssSource, /\.lane-row-group\.hydrating-init \.lane-card-shell\s*\{[^}]*scaleX\(0\)/);
     assert.match(cssSource, /\.lane-row-group\.dehydrating \.lane-card-content\s*\{[^}]*opacity:\s*0/);

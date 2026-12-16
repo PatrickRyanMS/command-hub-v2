@@ -261,7 +261,7 @@ function renderSegmentedIssueRing(cx, cy, stage, stepIdx, blocked, needsYou = fa
   // Rounded caps + 14-deg gap + #5A5A5A unstarted segments.
   const r = 31;
   const total = pipeline.steps.length;
-  const gapDeg = 14;
+  const gapDeg = 18;
   const segDeg = 360 / total - gapDeg;
   const arcs = [];
   for (let i = 0; i < total; i += 1) {
@@ -282,7 +282,7 @@ function renderSegmentedIssueRing(cx, cy, stage, stepIdx, blocked, needsYou = fa
           : isCurrent
             ? (pipeline.activeColor || "#479EF5")
             : "#5A5A5A";
-    arcs.push(`<path vector-effect="non-scaling-stroke" d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4.5" stroke-linecap="round"/>`);
+    arcs.push(`<path class="lane-ring-arc" d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4.2" stroke-linecap="round"/>`);
   }
   const label = blocked ? "BLK" : `${Math.min(total, Math.max(1, stepIdx + 1))}/${total}`;
   return `
@@ -296,6 +296,7 @@ function renderSegmentedIssueRing(cx, cy, stage, stepIdx, blocked, needsYou = fa
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const splineCurrentY = new Map();
+const dehydratingSlots = new Map(); // laneId -> { projectId, index } held open during 980ms exit animation
 
 function animateSplinePath(pathEl, laneId, coordX, coordY, issueX, targetY) {
   const fromY = splineCurrentY.has(laneId) ? splineCurrentY.get(laneId) : targetY;
@@ -445,6 +446,10 @@ function dehydrateLaneRow(laneEl, splineEl) {
   setTimeout(() => {
     laneEl.remove();
     splineEl?.remove();
+    if (dehydratingSlots.delete(laneId)) {
+      renderTopology();
+      fitGraphToViewport({ animate: true });
+    }
   }, 980);
 }
 
@@ -461,15 +466,49 @@ function renderProjectTopology(project) {
   const circ = 2 * Math.PI * rArc;
   const arcLen = (pct / 100) * circ;
 
+  // Reserve Y-slots ONLY for lanes whose DOM element is actively dehydrating in lanesLayer
+  // so neighboring lanes never overlap an exiting lane AND gaps always close cleanly at 980ms!
+  const prevSlots = (renderProjectTopology._lastOrderByProject?.get(project.id)) || [];
+  const activeIdSet = new Set(pLanes.map((l) => l.id));
+  const lanesLayerNow = document.getElementById("layer-lanes");
+  for (let idx = 0; idx < prevSlots.length; idx += 1) {
+    const prevId = prevSlots[idx];
+    const domStillPresent = Boolean(lanesLayerNow?.querySelector(`[data-lane-key="${CSS.escape(prevId)}"]`));
+    if (!activeIdSet.has(prevId) && domStillPresent && !dehydratingSlots.has(prevId)) {
+      dehydratingSlots.set(prevId, { projectId: project.id, index: idx });
+    }
+  }
+  // Prune any slot whose DOM element has already finished exiting
+  for (const [id, meta] of [...dehydratingSlots.entries()]) {
+    if (meta.projectId === project.id && !lanesLayerNow?.querySelector(`[data-lane-key="${CSS.escape(id)}"]`)) {
+      dehydratingSlots.delete(id);
+    }
+  }
+  const slotList = pLanes.map((lane) => ({ type: "active", id: lane.id, lane }));
+  const projectDehydrating = [...dehydratingSlots.entries()]
+    .filter(([, meta]) => meta.projectId === project.id)
+    .sort((a, b) => a[1].index - b[1].index);
+  for (const [id, meta] of projectDehydrating) {
+    const insertAt = Math.min(slotList.length, Math.max(0, meta.index));
+    slotList.splice(insertAt, 0, { type: "dehydrating", id });
+  }
+  if (!renderProjectTopology._lastOrderByProject) renderProjectTopology._lastOrderByProject = new Map();
+  renderProjectTopology._lastOrderByProject.set(project.id, pLanes.map((l) => l.id));
+
   // Anchor Project Coordinator at fixed Y = 260 so adding/removing lanes NEVER jumps the Coordinator!
   const coordY = 260;
   const rowGap = 124;
-  const laneRows = pLanes.map((lane, i) => ({
-    lane,
-    y: coordY + (i - (pLanes.length - 1) / 2) * rowGap,
-    pipeline: getLanePipeline(lane),
-    stepIdx: normalizeStageIndex(lane.stage, lane),
-  }));
+  const laneRows = [];
+  for (let i = 0; i < slotList.length; i += 1) {
+    const slot = slotList[i];
+    if (slot.type !== "active") continue;
+    laneRows.push({
+      lane: slot.lane,
+      y: coordY + (i - (slotList.length - 1) / 2) * rowGap,
+      pipeline: getLanePipeline(slot.lane),
+      stepIdx: normalizeStageIndex(slot.lane.stage, slot.lane),
+    });
+  }
 
   // Initialize persistent SVG layers once per project view (preserves DOM nodes for 60fps CSS transitions!)
   if (svg.dataset.viewKey !== viewKey) {
@@ -580,10 +619,10 @@ function renderProjectTopology(project) {
     const isRunning = l.status === "running";
     pathEl.setAttribute("stroke", color);
     if (pathEl.dataset.hydrating !== "1" && !pathEl.classList.contains("spline-hydrating")) {
+      if (pendingApr) pathEl.setAttribute("stroke-dasharray", "7 5");
+      else pathEl.removeAttribute("stroke-dasharray");
       pathEl.classList.toggle("spline-flowing", isRunning && !pendingApr);
     }
-    if (pendingApr) pathEl.setAttribute("stroke-dasharray", "7 5");
-    else if (!isRunning) pathEl.removeAttribute("stroke-dasharray");
     animateSplinePath(pathEl, l.id, coordX, coordY, issueX, row.y);
 
     // Update or create lane row group (includes the straight Issue -> Agent connector so it moves in 100% lockstep!)
