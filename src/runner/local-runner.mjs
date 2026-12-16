@@ -5,6 +5,23 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { buildHandoffNote, evaluateContextReading, verifyHandoffAck } from "../hub/context-guard.mjs";
 import { commitAndMergeWorktree, createLaneWorktree, getWorktreeDiff, isGitRepo, removeLaneWorktree } from "./worktree.mjs";
 
+export function isReviewApproved(turnText) {
+  const text = String(turnText || "").trim();
+  if (!text) return false;
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/[*`_#>\[\]]/g, "").trim())
+    .filter(Boolean);
+  const tail = lines.slice(-3).join("\n");
+  // Reject explicit negative verdicts in the final verdict lines
+  if (/\b(?:NOT\s+APPROVED|CHANGES\s+REQUESTED)\b/i.test(tail)) return false;
+  if (/^(?:verdict\s*:\s*)?REJECTED\b/im.test(tail)) return false;
+  // Positive explicit verdict in the final lines wins even if body prose mentions "invalid input is rejected"
+  if (/\bAPPROVED\b/i.test(tail)) return true;
+  // Fallback for whole-message verdict when reviewer placed APPROVED earlier
+  return /\bAPPROVED\b/i.test(text) && !/\b(?:NOT\s+APPROVED|CHANGES\s+REQUESTED)\b/i.test(text) && !/^verdict\s*:\s*REJECTED\b/im.test(text);
+}
+
 function resolveInsideRepo(repoRoot, relPath = ".") {
   if (!repoRoot || !existsSync(repoRoot)) {
     throw new Error("Project local checkout path does not exist.");
@@ -487,7 +504,7 @@ export function createLocalRunner({
 
     // 2. After a Review turn finishes -> APPROVED auto-triggers Ship (or Auto-Merge); issues auto-swap back to Build.
     if (lane.stage === "review") {
-      const approved = /\bAPPROVED\b/i.test(turnText) && !/\b(NOT\s+APPROVED|CHANGES\s+REQUESTED|REJECTED)\b/i.test(turnText);
+      const approved = isReviewApproved(turnText);
       if (approved) {
         await requestShipApproval({
           laneId: lane.id,

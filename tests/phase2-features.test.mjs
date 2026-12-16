@@ -8,7 +8,7 @@ import { createHubStore } from "../src/hub/store.mjs";
 import { createHubServer } from "../src/hub/server.mjs";
 import { createGitHubIssueService, normalizeIssueTriage } from "../src/hub/github-issues.mjs";
 import { createCopilotAdapter } from "../src/runner/copilot-adapter.mjs";
-import { createLocalRunner } from "../src/runner/local-runner.mjs";
+import { createLocalRunner, isReviewApproved } from "../src/runner/local-runner.mjs";
 
 async function startTestHub({ projectDir, personalDir }) {
   const registry = loadModelRoutingConfig();
@@ -371,5 +371,15 @@ describe("Phase 2 — Issue Spine, Capability Library, Weekly Updates & Knowledg
       store.close();
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("parses APPROVED review verdicts accurately even when body prose mentions 'rejected'", () => {
+    assert.equal(
+      isReviewApproved("Verified that null arrays are properly rejected by validation and 10/10 tests pass.\n\n**APPROVED**"),
+      true,
+    );
+    assert.equal(isReviewApproved("Found a bug in input validation.\n\nNOT APPROVED"), false);
+    assert.equal(isReviewApproved("Please fix the edge case.\n\nCHANGES REQUESTED"), false);
+    assert.equal(isReviewApproved("Verdict: REJECTED"), false);
   });
 });
