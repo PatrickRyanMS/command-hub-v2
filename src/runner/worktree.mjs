@@ -1,9 +1,32 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+
+function linkSharedNodeModules(absRepo, worktreePath) {
+  const srcNm = join(absRepo, "node_modules");
+  const dstNm = join(worktreePath, "node_modules");
+  if (existsSync(srcNm) && !existsSync(dstNm)) {
+    try {
+      symlinkSync(srcNm, dstNm, "junction");
+    } catch {
+      // Non-fatal if OS/filesystem disallows junctions
+    }
+  }
+}
+
+function unlinkSharedNodeModules(worktreePath) {
+  const dstNm = join(worktreePath, "node_modules");
+  try {
+    if (lstatSync(dstNm).isSymbolicLink()) {
+      unlinkSync(dstNm);
+    }
+  } catch {
+    // Ignore if absent or not a junction/symlink
+  }
+}
 
 async function runGit(args, cwd) {
   const { stdout, stderr } = await execFileAsync("git", args, {
@@ -36,6 +59,7 @@ export async function createLaneWorktree({ repoPath, worktreesRoot, laneId, base
   const branch = `hub/${safeId}`;
 
   if (existsSync(worktreePath)) {
+    linkSharedNodeModules(absRepo, worktreePath);
     return { worktreePath, branch, reused: true };
   }
 
@@ -57,6 +81,7 @@ export async function createLaneWorktree({ repoPath, worktreesRoot, laneId, base
       throw err;
     }
   }
+  linkSharedNodeModules(absRepo, worktreePath);
   return { worktreePath, branch, reused: false };
 }
 
@@ -85,6 +110,7 @@ export async function getWorktreeDiff(worktreePath) {
 
 export async function removeLaneWorktree({ repoPath, worktreePath }) {
   if (!worktreePath || !existsSync(worktreePath)) return { removed: false };
+  unlinkSharedNodeModules(worktreePath);
   await runGit(["worktree", "remove", "--force", worktreePath], resolve(repoPath));
   return { removed: true };
 }

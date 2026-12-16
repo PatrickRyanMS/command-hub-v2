@@ -334,10 +334,10 @@ function hydrateLaneRow(laneEl, splineEl, shouldFlow, delayMs = 0) {
   laneEl.dataset.hydrating = "1";
   laneEl.classList.add("hydrating-init");
 
-  // Use normalized pathLength="100" so stroke-dashoffset 100 -> 0 always maps 0% -> 100%
-  // cleanly even if the Bezier curve bends/stretches when a sibling lane arrives.
+  // Lock splineEl from t=0 so SSE ticks never re-add .spline-flowing during the delay or draw.
   const innerSpline = laneEl.querySelector(".lane-agent-spline");
   if (splineEl) {
+    splineEl.dataset.hydrating = "1";
     splineEl.setAttribute("pathLength", "100");
     splineEl.classList.remove("spline-flowing", "spline-hydrating");
     splineEl.style.strokeDasharray = "100";
@@ -350,20 +350,30 @@ function hydrateLaneRow(laneEl, splineEl, shouldFlow, delayMs = 0) {
     innerSpline.style.strokeDashoffset = "100";
   }
 
+  let outerAnim = null;
+  let innerAnim = null;
   const launchReveal = () => {
     if (laneEl.dataset.dehydrating === "1") return;
     requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (laneEl.dataset.dehydrating === "1") return;
-        if (splineEl) {
-          splineEl.classList.add("spline-hydrating");
-          splineEl.style.strokeDashoffset = "0";
-        }
-        laneEl.classList.remove("hydrating-init");
-        if (innerSpline) {
-          innerSpline.style.strokeDashoffset = "0";
-        }
-      });
+      if (laneEl.dataset.dehydrating === "1") return;
+      // Deterministic Web Animations API draw: exact 200ms outer spline, exact 160ms inner spline at +450ms
+      if (splineEl && typeof splineEl.animate === "function") {
+        outerAnim = splineEl.animate(
+          [{ strokeDashoffset: 100 }, { strokeDashoffset: 0 }],
+          { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+        );
+      } else if (splineEl) {
+        splineEl.style.strokeDashoffset = "0";
+      }
+      laneEl.classList.remove("hydrating-init");
+      if (innerSpline && typeof innerSpline.animate === "function") {
+        innerAnim = innerSpline.animate(
+          [{ strokeDashoffset: 100 }, { strokeDashoffset: 0 }],
+          { duration: 160, delay: 450, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+        );
+      } else if (innerSpline) {
+        innerSpline.style.strokeDashoffset = "0";
+      }
     });
   };
   if (delayMs > 0) {
@@ -374,6 +384,9 @@ function hydrateLaneRow(laneEl, splineEl, shouldFlow, delayMs = 0) {
 
   setTimeout(() => {
     delete laneEl.dataset.hydrating;
+    if (splineEl) delete splineEl.dataset.hydrating;
+    outerAnim?.cancel();
+    innerAnim?.cancel();
     if (laneEl.dataset.dehydrating === "1") return;
     if (splineEl) {
       splineEl.classList.remove("spline-hydrating");
@@ -566,7 +579,7 @@ function renderProjectTopology(project) {
     }
     const isRunning = l.status === "running";
     pathEl.setAttribute("stroke", color);
-    if (!pathEl.classList.contains("spline-hydrating")) {
+    if (pathEl.dataset.hydrating !== "1" && !pathEl.classList.contains("spline-hydrating")) {
       pathEl.classList.toggle("spline-flowing", isRunning && !pendingApr);
     }
     if (pendingApr) pathEl.setAttribute("stroke-dasharray", "7 5");
@@ -1184,8 +1197,19 @@ function renderChat() {
   if (state.streamingReply) {
     htmlParts.push(`<div class="chat-msg assistant"><div class="chat-msg-meta">${escapeHtml(coordModel)} · responding</div><div class="chat-msg-body">${renderSafeMarkdown(state.streamingReply)}</div></div>`);
   }
-  container.innerHTML = htmlParts.join("");
-  container.scrollTop = container.scrollHeight;
+  const nextHtml = htmlParts.join("");
+  if (container.dataset.chatHash !== nextHtml) {
+    const prevScrollTop = container.scrollTop;
+    const wasAtBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 48;
+    container.dataset.chatHash = nextHtml;
+    container.innerHTML = nextHtml;
+    if (wasAtBottom || state.forceChatScrollBottom) {
+      container.scrollTop = container.scrollHeight;
+      state.forceChatScrollBottom = false;
+    } else {
+      container.scrollTop = prevScrollTop;
+    }
+  }
   renderChatWorkingBar();
 }
 
@@ -1836,6 +1860,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   $("chat-input").value = "";
   state.chatPending = true;
   state.chatStartedAt = Date.now();
+  state.forceChatScrollBottom = true;
   state.chatActivity = "Thinking…";
   state.optimisticUserMsg = content;
   state.streamingReply = "";
