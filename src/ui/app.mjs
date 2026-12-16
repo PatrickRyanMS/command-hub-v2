@@ -1231,11 +1231,13 @@ function renderChat() {
     msgs.push({ role: "user", content: state.optimisticUserMsg });
   }
   const htmlParts = msgs.map(
-    (m) => `<div class="chat-msg ${escapeHtml(m.role)}"><div class="chat-msg-meta">${escapeHtml(m.role === "user" ? "You" : m.model || "Coordinator")}</div><div class="chat-msg-body">${renderSafeMarkdown(m.content)}</div></div>`,
+    (m, idx) =>
+      `<div class="chat-msg ${escapeHtml(m.role)}" data-msg-idx="${idx}" title="Right-click to copy full message"><div class="chat-msg-meta"><span>${escapeHtml(m.role === "user" ? "You" : m.model || "Coordinator")}</span><button type="button" class="chat-copy-btn" data-copy-msg="${idx}" aria-label="Copy message">Copy</button></div><div class="chat-msg-body">${renderSafeMarkdown(m.content)}</div></div>`,
   );
   if (state.streamingReply) {
-    htmlParts.push(`<div class="chat-msg assistant"><div class="chat-msg-meta">${escapeHtml(coordModel)} · responding</div><div class="chat-msg-body">${renderSafeMarkdown(state.streamingReply)}</div></div>`);
+    htmlParts.push(`<div class="chat-msg assistant" data-msg-streaming="1"><div class="chat-msg-meta"><span>${escapeHtml(coordModel)} · responding</span></div><div class="chat-msg-body">${renderSafeMarkdown(state.streamingReply)}</div></div>`);
   }
+  state._renderedMsgs = msgs;
   const nextHtml = htmlParts.join("");
   if (container.dataset.chatHash !== nextHtml) {
     const prevScrollTop = container.scrollTop;
@@ -1877,6 +1879,35 @@ document.querySelectorAll("[data-acct-scope]").forEach((tab) => {
     });
     renderTelemetry();
   });
+});
+
+// Right-click or click hover Copy button on any chat bubble to copy the full raw response
+async function copyChatMessageText(text) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("Copied full message to clipboard.");
+  } catch {
+    showToast("Clipboard copy failed — try selecting text manually.");
+  }
+}
+$("chat-messages").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-copy-msg]");
+  if (!btn) return;
+  const msg = state._renderedMsgs?.[Number(btn.dataset.copyMsg)];
+  if (msg?.content) copyChatMessageText(msg.content);
+});
+$("chat-messages").addEventListener("contextmenu", (e) => {
+  // Preserve native browser context menu if user has highlighted a partial text selection
+  if (window.getSelection?.()?.toString().trim()) return;
+  const bubble = e.target.closest(".chat-msg");
+  if (!bubble) return;
+  const text = bubble.dataset.msgStreaming === "1"
+    ? state.streamingReply
+    : state._renderedMsgs?.[Number(bubble.dataset.msgIdx)]?.content;
+  if (!text) return;
+  e.preventDefault();
+  copyChatMessageText(text);
 });
 
 // Coordinator Chat bindings (Shift+Enter newline, Enter send; strictly bound to active view!)

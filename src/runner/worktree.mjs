@@ -153,7 +153,12 @@ export async function commitAndMergeWorktree({
 
   // Merge into targetBranch in the main repository checkout
   await runGit(["checkout", targetBranch], absRepo);
-  await runGit(["merge", "--no-ff", branch, "-m", `Merge ${branch}: ${commitMessage}${closingTrailer}`], absRepo);
+  try {
+    await runGit(["merge", "--no-ff", branch, "-m", `Merge ${branch}: ${commitMessage}${closingTrailer}`], absRepo);
+  } catch (err) {
+    await runGit(["merge", "--abort"], absRepo).catch(() => {});
+    throw err;
+  }
   await removeLaneWorktree({ repoPath: absRepo, worktreePath }).catch(() => {});
   await runGit(["branch", "-d", branch], absRepo).catch(() => {});
 
