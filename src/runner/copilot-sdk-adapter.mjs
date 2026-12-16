@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isNodeModulesFresh } from "./worktree.mjs";
 
 const ENV_KEYS = new Set([
   "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
@@ -230,6 +231,7 @@ export function createCopilotSdkAdapter({
               allowGitMetaDirs: request?.kind === "read" ? gitMetaDirs : [],
             });
             if (pathClass.status === "malformed") {
+              holder.onEvent?.({ type: "friction", kind: "permission.rejected", summary: `Auto-rejected malformed path: ${String(targetPath).slice(0, 120)}` });
               return { kind: "reject", feedback: pathClass.reason };
             }
             if (pathClass.status === "inside" && autoApproveReads && noBypass && (request?.kind === "read" || !isReadOnly)) {
@@ -243,18 +245,20 @@ export function createCopilotSdkAdapter({
               return { kind: "approve-once" };
             }
           }
-          // Auto-reject speculative `npm ci` when dependencies are already linked or untouched
+          // Auto-reject speculative `npm ci` when dependencies are already linked and fresh
           // so workers run `node --test` / `npm test` directly instead of interrupting the operator.
           if (!isReadOnly && request?.kind === "shell") {
             const cmdText = request?.fullCommandText || request?.command || "";
-            if (/^\s*npm\s+(?:ci|install|i)(?:\s+--[a-z0-9-]+)*\s*$/i.test(cmdText) && existsSync(join(workingDirectory, "node_modules"))) {
+            if (/^\s*npm\s+(?:ci|install|i)(?:\s+--[a-z0-9-]+)*\s*$/i.test(cmdText) && isNodeModulesFresh(workingDirectory)) {
+              holder.onEvent?.({ type: "friction", kind: "permission.rejected", summary: `Auto-rejected redundant '${cmdText.trim()}' (node_modules already fresh)` });
               return {
                 kind: "reject",
                 feedback:
-                  "Dependencies are already linked in node_modules. Do NOT run 'npm ci' or bare 'npm install'—run 'node --test' or 'npm test' directly.",
+                  "Dependencies are already linked and fresh in node_modules. Do NOT run 'npm ci' or bare 'npm install'—run 'node --test' or 'npm test' directly.",
               };
             }
             if (hasShellChainingOrEval(cmdText)) {
+              holder.onEvent?.({ type: "friction", kind: "permission.rejected", summary: `Auto-rejected chained/eval shell: ${cmdText.trim().slice(0, 120)}` });
               return {
                 kind: "reject",
                 feedback:
@@ -267,21 +271,28 @@ export function createCopilotSdkAdapter({
           }
           // Route consequential commands (push, install, unknown shell, outside-worktree paths) to Needs-You.
           if (typeof holder.requestApproval === "function") {
-            const decision = await holder.requestApproval({
-              kind: "permission",
-              title: formatPermissionTitle(request, key),
-              prompt: `Copilot SDK (${model}) requested ${request?.kind || "tool"} permission in ${workingDirectory}.`,
-              commandPreview: formatPermissionPreview(request),
-            });
-            if (decision?.status === "approved") {
-              return { kind: "approve-once" };
+            holder.awaitingApproval = (holder.awaitingApproval || 0) + 1;
+            holder.pauseTurnTimer?.();
+            try {
+              const decision = await holder.requestApproval({
+                kind: "permission",
+                title: formatPermissionTitle(request, key),
+                prompt: `Copilot SDK (${model}) requested ${request?.kind || "tool"} permission in ${workingDirectory}.`,
+                commandPreview: formatPermissionPreview(request),
+              });
+              if (decision?.status === "approved") {
+                return { kind: "approve-once" };
+              }
+              return {
+                kind: "reject",
+                feedback:
+                  decision?.decisionNote ||
+                  "Denied by operator in Command Hub Needs-You inbox. Do not stop the task—retry using a valid repository-relative path or approved command inside your worktree.",
+              };
+            } finally {
+              holder.awaitingApproval = Math.max(0, (holder.awaitingApproval || 1) - 1);
+              if (holder.awaitingApproval === 0) holder.resetTurnTimer?.();
             }
-            return {
-              kind: "reject",
-              feedback:
-                decision?.decisionNote ||
-                "Denied by operator in Command Hub Needs-You inbox. Do not stop the task—retry using a valid repository-relative path or approved command inside your worktree.",
-            };
           }
           return { kind: "reject", feedback: "No operator approval channel attached." };
         },
@@ -377,6 +388,121 @@ export function createCopilotSdkAdapter({
     return holder.contextInfo;
   }
 
+  async function sendWithActivityTimeout(holder, options, timeoutMs) {
+    const session = holder.session;
+    if (typeof session.send !== "function" || typeof session.on !== "function") {
+      return session.sendAndWait(options, timeoutMs);
+    }
+
+    return new Promise((resolveTurn, rejectTurn) => {
+      let settled = false;
+      let messageId;
+      let requestStarted = false;
+      let admitted = false;
+      let lastAssistantMessage;
+      let timer = null;
+      const buffered = [];
+
+      const clearTimer = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+
+      const finish = (err, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+        holder.pauseTurnTimer = null;
+        holder.resetTurnTimer = null;
+        try {
+          unsubscribe?.();
+        } catch {
+          // Ignore unsubscribe errors
+        }
+        if (err) rejectTurn(err);
+        else resolveTurn(value);
+      };
+
+      const resetTimer = () => {
+        clearTimer();
+        if (settled || (holder.awaitingApproval || 0) > 0) return;
+        timer = setTimeout(() => {
+          finish(new Error(`Timeout after ${timeoutMs}ms of inactivity waiting for session.idle`));
+        }, timeoutMs);
+      };
+
+      holder.pauseTurnTimer = clearTimer;
+      holder.resetTurnTimer = resetTimer;
+
+      const observe = (event) => {
+        if (!event || event.agentId) return;
+        if (event.type === "user.message" && event.data?.messageId === messageId) {
+          requestStarted = true;
+          resetTimer();
+        } else if (
+          event.type === "session.warning" &&
+          event.data?.warningType === "policy_blocked" &&
+          event.data?.originatingMessageId === messageId
+        ) {
+          requestStarted = true;
+          resetTimer();
+        } else if (
+          event.type === "assistant.message" &&
+          (event.data?.originatingMessageId === messageId || (!event.data?.originatingMessageId && requestStarted))
+        ) {
+          lastAssistantMessage = event;
+          if (event.data?.originatingMessageId === messageId) requestStarted = true;
+          resetTimer();
+        } else if (event.type === "session.idle" && requestStarted && event.data?.mode !== "autopilot") {
+          if (event.data?.aborted) {
+            finish(new Error("The requested run was aborted before completion."));
+          } else {
+            finish(null, lastAssistantMessage);
+          }
+        } else if (event.type === "session.autopilot_stopped" && messageId && event.data?.requestId === messageId) {
+          if (event.data?.reason === "error") {
+            finish(new Error("Autopilot request failed"));
+          } else if (event.data?.reason === "aborted") {
+            finish(new Error("The requested run was aborted before completion."));
+          } else {
+            finish(null, lastAssistantMessage);
+          }
+        } else if (
+          event.type === "session.error" &&
+          (!event.data?.originatingMessageId || event.data?.originatingMessageId === messageId)
+        ) {
+          const error = new Error(event.data?.message || "SDK session error");
+          if (event.data?.stack) error.stack = event.data.stack;
+          finish(error);
+        } else {
+          resetTimer();
+        }
+      };
+
+      const unsubscribe = session.on((event) => {
+        if (!admitted) buffered.push(event);
+        else observe(event);
+      });
+
+      resetTimer();
+      Promise.resolve(session.send(options))
+        .then((id) => {
+          messageId = id;
+          admitted = true;
+          for (const evt of buffered) {
+            if (settled) break;
+            observe(evt);
+          }
+          buffered.length = 0;
+        })
+        .catch((err) => {
+          finish(err);
+        });
+    });
+  }
+
   async function runTurn({
     laneId,
     worktreePath,
@@ -409,7 +535,7 @@ export function createCopilotSdkAdapter({
     holder.needsBreak = false;
 
     const fullPrompt = systemGuidance ? `${systemGuidance}\n\n${prompt}` : prompt;
-    const response = await holder.session.sendAndWait({ prompt: fullPrompt }, turnTimeoutMs);
+    const response = await sendWithActivityTimeout(holder, { prompt: fullPrompt }, turnTimeoutMs);
     const hostContext = await readHostContext(holder);
     const text = holder.turnText.trim() || response?.data?.content || response?.content || "(completed)";
 

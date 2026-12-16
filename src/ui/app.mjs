@@ -28,8 +28,8 @@ const WORK_PIPELINES = {
   code: {
     steps: ["build", "verify", "review", "ship"],
     labels: ["Build", "Verify", "Review", "Ship"],
-    stepColors: ["#54B054", "#38BDF8", "#479EF5", "#34D399"],
-    activeColor: "#479EF5",
+    stepColors: ["#4F8FF7", "#FFB703", "#B07CFF", "#76D947"],
+    activeColor: "#4F8FF7",
   },
   research: {
     steps: ["scan", "read", "report"],
@@ -263,41 +263,47 @@ function hexPoints(cx, cy, r) {
   return pts.join(" ");
 }
 
+function getRingArcColor(pipeline, idx, stage, stepIdx, blocked, needsYou = false) {
+  const isDone = stage === "done";
+  const isCurrent = !isDone && idx === stepIdx;
+  const isCompleted = isDone || idx < stepIdx;
+  return blocked && isCurrent
+    ? "#F47067"
+    : needsYou && isCurrent
+      ? "#2EC4B6"
+      : isCurrent || isCompleted
+        ? getStepColor(pipeline, idx)
+        : "#5A5A5A";
+}
+
 function renderSegmentedIssueRing(cx, cy, stage, stepIdx, blocked, needsYou = false, pipeline = WORK_PIPELINES.code) {
-  // Work-type-aware segmented step ring (5 segments for Code, 3 segments for Researcher)
-  // Rounded caps + 14-deg gap + #5A5A5A unstarted segments.
+  // Work-type-aware segmented step ring (4 segments for Code, 3 segments for Researcher/Triage)
+  // Rounded caps + 18-deg gap + #5A5A5A unstarted segments.
   const r = 31;
   const total = pipeline.steps.length;
   const gapDeg = 18;
   const segDeg = 360 / total - gapDeg;
+  const baseDeg = -90 - 180 / total;
   const arcs = [];
   for (let i = 0; i < total; i += 1) {
-    const startDeg = -90 + i * (360 / total) + gapDeg / 2;
+    const startDeg = baseDeg + i * (360 / total) + gapDeg / 2;
     const endDeg = startDeg + segDeg;
     const rad = (d) => (d * Math.PI) / 180;
     const x1 = cx + r * Math.cos(rad(startDeg));
     const y1 = cy + r * Math.sin(rad(startDeg));
     const x2 = cx + r * Math.cos(rad(endDeg));
     const y2 = cy + r * Math.sin(rad(endDeg));
-    const isDone = stage === "done";
-    const isCurrent = !isDone && i === stepIdx;
-    const isCompleted = isDone || i < stepIdx;
-    const color = blocked && isCurrent
-      ? "#F47067"
-      : needsYou && isCurrent
-        ? "#2EC4B6"
-        : isCurrent || isCompleted
-          ? getStepColor(pipeline, i)
-          : "#5A5A5A";
-    arcs.push(`<path class="lane-ring-arc" d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4.2" stroke-linecap="round"/>`);
+    const color = getRingArcColor(pipeline, i, stage, stepIdx, blocked, needsYou);
+    arcs.push(`<path class="lane-ring-arc" data-step-idx="${i}" d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" style="stroke:${color}" stroke-width="4.2" stroke-linecap="round"/>`);
   }
   const label = blocked ? "BLK" : `${Math.min(total, Math.max(1, stepIdx + 1))}/${total}`;
+  const labelFill = blocked ? "#FF9F99" : needsYou ? "#70ECE0" : "#F3F3F3";
   return `
     <g class="lane-ring-geometry">
       <circle cx="${cx}" cy="${cy}" r="25" fill="#1A1A1A"/>
       ${arcs.join("")}
     </g>
-    <text class="lane-ring-label" x="${cx}" y="${cy + 4}" text-anchor="middle" fill="${blocked ? "#FF9F99" : needsYou ? "#70ECE0" : "#F3F3F3"}" font-size="11.5" font-weight="700">${label}</text>
+    <text class="lane-ring-label" x="${cx}" y="${cy + 4}" text-anchor="middle" style="fill:${labelFill}" font-size="11.5" font-weight="700">${label}</text>
   `;
 }
 
@@ -625,10 +631,13 @@ function renderProjectTopology(project) {
       splinesLayer.appendChild(pathEl);
     }
     const isRunning = l.status === "running";
-    pathEl.setAttribute("stroke", color);
+    pathEl.style.stroke = color;
     if (pathEl.dataset.hydrating !== "1" && !pathEl.classList.contains("spline-hydrating")) {
-      if (pendingApr) pathEl.setAttribute("stroke-dasharray", "7 5");
-      else pathEl.removeAttribute("stroke-dasharray");
+      if (pendingApr) {
+        if (pathEl.getAttribute("stroke-dasharray") !== "7 5") pathEl.setAttribute("stroke-dasharray", "7 5");
+      } else if (pathEl.hasAttribute("stroke-dasharray")) {
+        pathEl.removeAttribute("stroke-dasharray");
+      }
       pathEl.classList.toggle("spline-flowing", isRunning && !pendingApr);
     }
     animateSplinePath(pathEl, l.id, coordX, coordY, issueX, row.y);
@@ -724,25 +733,30 @@ function renderProjectTopology(project) {
       g.appendChild(phaseWaveEl);
     }
     const isHydrating = g.dataset.hydrating === "1";
-    innerSpline.setAttribute("d", `M ${issueX + 32} 0 L ${agentX} 0`);
-    innerSpline.setAttribute("stroke", color);
+    const innerD = `M ${issueX + 32} 0 L ${agentX} 0`;
+    if (innerSpline.getAttribute("d") !== innerD) innerSpline.setAttribute("d", innerD);
+    innerSpline.style.stroke = color;
     if (!isHydrating) {
       if (pendingApr) {
-        innerSpline.setAttribute("stroke-dasharray", "7 5");
-      } else {
+        if (innerSpline.getAttribute("stroke-dasharray") !== "7 5") innerSpline.setAttribute("stroke-dasharray", "7 5");
+      } else if (innerSpline.hasAttribute("stroke-dasharray")) {
         innerSpline.removeAttribute("stroke-dasharray");
       }
       innerSpline.classList.toggle("spline-flowing", isRunning && !pendingApr);
     }
 
-    // Hold card pulse until hydration finishes so pulse ripples never appear before the card reveals
-    const cardPulseKey = !isNew && !isHydrating && isRunning && !pendingApr ? `${agentX}:${color}` : "";
+    // Hold card pulse until hydration finishes; key ONLY on active/geometry (never color) so color fades smoothly without restarting ripples!
+    const cardPulseKey = !isNew && !isHydrating && isRunning && !pendingApr ? String(agentX) : "";
     if (cardPulseLayer.dataset.pulseKey !== cardPulseKey) {
       cardPulseLayer.dataset.pulseKey = cardPulseKey;
       cardPulseLayer.innerHTML = cardPulseKey
-        ? `<rect class="agent-card-pulse" x="${agentX}" y="-28" width="410" height="56" rx="8" stroke="${color}"/>
-           <rect class="agent-card-pulse agent-card-pulse-2" x="${agentX}" y="-28" width="410" height="56" rx="8" stroke="${color}"/>`
+        ? `<rect class="agent-card-pulse" x="${agentX}" y="-28" width="410" height="56" rx="8" style="stroke:${color}"/>
+           <rect class="agent-card-pulse agent-card-pulse-2" x="${agentX}" y="-28" width="410" height="56" rx="8" style="stroke:${color}"/>`
         : "";
+    } else if (cardPulseKey) {
+      for (const rect of cardPulseLayer.querySelectorAll(".agent-card-pulse")) {
+        rect.style.stroke = color;
+      }
     }
 
     const phaseLabel = row.pipeline.labels[row.stepIdx] || "";
@@ -753,10 +767,10 @@ function renderProjectTopology(project) {
         : isRunning
           ? color
           : "#949494";
-    const phaseWaveKey = `${phaseLabel}:${isRunning && !pendingApr}:${phaseColor}`;
+    const phaseWaveKey = `${phaseLabel}:${isRunning && !pendingApr}`;
+    phaseWaveEl.style.fill = phaseColor;
     if (phaseWaveEl.dataset.waveKey !== phaseWaveKey) {
       phaseWaveEl.dataset.waveKey = phaseWaveKey;
-      phaseWaveEl.setAttribute("fill", phaseColor);
       if (isRunning && !pendingApr && phaseLabel) {
         phaseWaveEl.innerHTML = [...phaseLabel]
           .map(
@@ -769,30 +783,91 @@ function renderProjectTopology(project) {
       }
     }
 
-    // Do NOT replace contentGroup.innerHTML mid-hydration (that would recreate elements at opacity:1 / scaleX(1) and skip the 6-beat reveal!)
+    // Keep lane-row-content DOM nodes persistent after initial build so color transitions cross-fade smoothly and worker-pulse never restarts!
     if (!isHydrating) {
-      contentGroup.innerHTML = `
-        <g class="lane-issue-ring-wrap" data-issue-ring="${escapeHtml(l.id)}">
-          ${renderSegmentedIssueRing(issueX, 0, l.stage, row.stepIdx, blocked, Boolean(pendingApr), row.pipeline)}
-        </g>
-        <text class="lane-issue-text" x="${issueX}" y="48" text-anchor="middle" fill="#F3F3F3" font-size="11.5" font-weight="700">${l.issueNumber ? `#${l.issueNumber} ` : ""}${escapeHtml(shortTitle)}</text>
-        <g class="lane-agent-card">
-          <rect class="lane-card-shell" x="${agentX}" y="-28" width="410" height="56" rx="8" fill="#1E1E1E" stroke="${pendingApr ? "#2EC4B6" : blocked || isFailed ? "#F47067" : isRunning ? color : age.stale ? "#F2B84B" : "#2D2D2D"}" stroke-width="${isRunning ? 1.8 : 1.4}"/>
-          <g class="lane-card-content">
-            ${lPct > 0 ? `<circle cx="${agentX + 28}" cy="0" r="${lr}" fill="none" stroke="${contextColor(lPct)}" stroke-width="3" stroke-dasharray="${lArc.toFixed(1)} ${lCirc.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${agentX + 28} 0)"/>` : ""}
-            <text x="${agentX + 28}" y="3.5" text-anchor="middle" fill="#F3F3F3" font-size="9" font-weight="700">${lPct.toFixed(0)}%</text>
-            ${isRunning ? `<circle class="worker-pulse" cx="${agentX + 58}" cy="-9" r="3.5" fill="${color}"/>` : ""}
-            <text x="${agentX + (isRunning ? 67 : 54)}" y="-5" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(roleLabel)} · ${escapeHtml(l.activeModel)}</text>
-            <text x="${agentX + 54}" y="13" fill="${statusColor}" font-size="11">${escapeHtml(statusLine)}</text>
-            ${pendingApr && pendingApr.kind !== "handoff"
-              ? `<g data-quick-approve="${escapeHtml(pendingApr.id)}"><rect x="${agentX + 328}" y="-13" width="70" height="26" rx="4" fill="#0D2F30" stroke="#2EC4B6"/><text x="${agentX + 363}" y="4" text-anchor="middle" fill="#70ECE0" font-size="11" font-weight="600">Approve</text></g>`
-              : blocked || pendingApr?.kind === "handoff"
-                ? `<g data-quick-restart="${escapeHtml(l.id)}"><rect x="${agentX + 328}" y="-13" width="70" height="26" rx="4" fill="#3A1416" stroke="#F47067"/><text x="${agentX + 363}" y="4" text-anchor="middle" fill="#FF9F99" font-size="11" font-weight="600">Restart</text></g>`
-                : `<rect x="${agentX + 340}" y="-12" width="56" height="24" rx="4" fill="#242424" stroke="#3A3A3A"/><text x="${agentX + 368}" y="4" text-anchor="middle" fill="#C4C4C4" font-size="11" font-weight="600">${isLogOnly ? "Log" : "Diff"}</text>`
-            }
+      const stepCountKey = String(row.pipeline.steps.length);
+      const cardStroke = pendingApr ? "#2EC4B6" : blocked || isFailed ? "#F47067" : isRunning ? color : age.stale ? "#F2B84B" : "#2D2D2D";
+      const issueTitleText = `${l.issueNumber ? `#${l.issueNumber} ` : ""}${shortTitle}`;
+      const roleTitleText = `${roleLabel} · ${l.activeModel}`;
+      const actionKey = pendingApr && pendingApr.kind !== "handoff"
+        ? `approve:${pendingApr.id}`
+        : blocked || pendingApr?.kind === "handoff"
+          ? `restart:${l.id}`
+          : `view:${isLogOnly ? "log" : "diff"}`;
+      const actionMarkup = pendingApr && pendingApr.kind !== "handoff"
+        ? `<g data-quick-approve="${escapeHtml(pendingApr.id)}"><rect x="${agentX + 328}" y="-13" width="70" height="26" rx="4" fill="#0D2F30" stroke="#2EC4B6"/><text x="${agentX + 363}" y="4" text-anchor="middle" fill="#70ECE0" font-size="11" font-weight="600">Approve</text></g>`
+        : blocked || pendingApr?.kind === "handoff"
+          ? `<g data-quick-restart="${escapeHtml(l.id)}"><rect x="${agentX + 328}" y="-13" width="70" height="26" rx="4" fill="#3A1416" stroke="#F47067"/><text x="${agentX + 363}" y="4" text-anchor="middle" fill="#FF9F99" font-size="11" font-weight="600">Restart</text></g>`
+          : `<rect x="${agentX + 340}" y="-12" width="56" height="24" rx="4" fill="#242424" stroke="#3A3A3A"/><text x="${agentX + 368}" y="4" text-anchor="middle" fill="#C4C4C4" font-size="11" font-weight="600">${isLogOnly ? "Log" : "Diff"}</text>`;
+
+      if (contentGroup.dataset.stepCount !== stepCountKey || !contentGroup.firstChild) {
+        contentGroup.dataset.stepCount = stepCountKey;
+        contentGroup.innerHTML = `
+          <g class="lane-issue-ring-wrap" data-issue-ring="${escapeHtml(l.id)}">
+            ${renderSegmentedIssueRing(issueX, 0, l.stage, row.stepIdx, blocked, Boolean(pendingApr), row.pipeline)}
           </g>
-        </g>
-      `;
+          <text class="lane-issue-text lane-issue-title" x="${issueX}" y="48" text-anchor="middle" fill="#F3F3F3" font-size="11.5" font-weight="700">${escapeHtml(issueTitleText)}</text>
+          <g class="lane-agent-card">
+            <rect class="lane-card-shell" x="${agentX}" y="-28" width="410" height="56" rx="8" fill="#1E1E1E" style="stroke:${cardStroke}" stroke-width="${isRunning ? 1.8 : 1.4}"/>
+            <g class="lane-card-content">
+              <circle class="lane-ctx-arc" cx="${agentX + 28}" cy="0" r="${lr}" fill="none" stroke="${contextColor(lPct)}" stroke-width="3" stroke-dasharray="${lArc.toFixed(1)} ${lCirc.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${agentX + 28} 0)" style="opacity:${lPct > 0 ? 1 : 0}"/>
+              <text class="lane-ctx-pct" x="${agentX + 28}" y="3.5" text-anchor="middle" fill="#F3F3F3" font-size="9" font-weight="700">${lPct.toFixed(0)}%</text>
+              <circle class="worker-pulse" cx="${agentX + 58}" cy="-9" r="3.5" style="fill:${color};display:${isRunning ? "" : "none"}"/>
+              <text class="lane-role-title" x="${agentX + (isRunning ? 67 : 54)}" y="-5" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(roleTitleText)}</text>
+              <text class="lane-status-text" x="${agentX + 54}" y="13" style="fill:${statusColor}" font-size="11">${escapeHtml(statusLine)}</text>
+              <g class="lane-action-slot" data-action-key="${escapeHtml(actionKey)}">${actionMarkup}</g>
+            </g>
+          </g>
+        `;
+      } else {
+        for (const arc of contentGroup.querySelectorAll(".lane-ring-arc")) {
+          const idx = Number(arc.dataset.stepIdx);
+          arc.style.stroke = getRingArcColor(row.pipeline, idx, l.stage, row.stepIdx, blocked, Boolean(pendingApr));
+        }
+        const ringLabel = contentGroup.querySelector(".lane-ring-label");
+        if (ringLabel) {
+          const totalSteps = row.pipeline.steps.length;
+          ringLabel.textContent = blocked ? "BLK" : `${Math.min(totalSteps, Math.max(1, row.stepIdx + 1))}/${totalSteps}`;
+          ringLabel.style.fill = blocked ? "#FF9F99" : pendingApr ? "#70ECE0" : "#F3F3F3";
+        }
+        const titleEl = contentGroup.querySelector(".lane-issue-title");
+        if (titleEl && titleEl.textContent !== issueTitleText) titleEl.textContent = issueTitleText;
+
+        const shell = contentGroup.querySelector(".lane-card-shell");
+        if (shell) {
+          shell.style.stroke = cardStroke;
+          shell.setAttribute("stroke-width", isRunning ? "1.8" : "1.4");
+        }
+        const ctxArc = contentGroup.querySelector(".lane-ctx-arc");
+        if (ctxArc) {
+          ctxArc.setAttribute("stroke", contextColor(lPct));
+          ctxArc.setAttribute("stroke-dasharray", `${lArc.toFixed(1)} ${lCirc.toFixed(1)}`);
+          ctxArc.style.opacity = lPct > 0 ? "1" : "0";
+        }
+        const ctxPct = contentGroup.querySelector(".lane-ctx-pct");
+        if (ctxPct) ctxPct.textContent = `${lPct.toFixed(0)}%`;
+
+        const pulseDot = contentGroup.querySelector(".worker-pulse");
+        if (pulseDot) {
+          pulseDot.style.fill = color;
+          pulseDot.style.display = isRunning ? "" : "none";
+        }
+        const roleEl = contentGroup.querySelector(".lane-role-title");
+        if (roleEl) {
+          roleEl.setAttribute("x", String(agentX + (isRunning ? 67 : 54)));
+          if (roleEl.textContent !== roleTitleText) roleEl.textContent = roleTitleText;
+        }
+        const statusEl = contentGroup.querySelector(".lane-status-text");
+        if (statusEl) {
+          statusEl.style.fill = statusColor;
+          if (statusEl.textContent !== statusLine) statusEl.textContent = statusLine;
+        }
+        const actionSlot = contentGroup.querySelector(".lane-action-slot");
+        if (actionSlot && actionSlot.dataset.actionKey !== actionKey) {
+          actionSlot.dataset.actionKey = actionKey;
+          actionSlot.innerHTML = actionMarkup;
+        }
+      }
     }
 
     if (isNew) {
@@ -854,7 +929,9 @@ function renderTopology() {
     for (const ln of node.laneNodes) {
       const hasPending = state.approvals.some((a) => a.status === "pending" && a.laneId === ln.lane.id);
       const isRunning = ln.lane.status === "running" && !hasPending;
-      const lColor = hasPending ? "#2EC4B6" : ln.lane.contextStopped || ln.lane.stage === "blocked" ? "#F47067" : ln.lane.activeRole === "triage" ? "#F2B84B" : ln.lane.activeRole === "research" ? "#A78BFA" : ln.lane.stage === "review" ? "#479EF5" : "#54B054";
+      const lnPipe = getLanePipeline(ln.lane);
+      const lnStepColor = getStepColor(lnPipe, normalizeStageIndex(ln.lane.stage, ln.lane));
+      const lColor = hasPending ? "#2EC4B6" : ln.lane.contextStopped || ln.lane.stage === "blocked" ? "#F47067" : lnStepColor;
       const lDash = hasPending ? 'stroke-dasharray="7 5"' : "";
       const lClass = isRunning ? 'class="spline-flowing"' : "";
       // Directly out of right edge of Project Ring (projX + 34) — ZERO dead space!
@@ -905,7 +982,8 @@ function renderTopology() {
       const l = ln.lane;
       const pendingApr = state.approvals.find((a) => a.status === "pending" && a.laneId === l.id);
       const isRunning = l.status === "running" && !pendingApr;
-      const border = pendingApr ? "#2EC4B6" : l.contextStopped || l.stage === "blocked" ? "#F47067" : isRunning ? "#54B054" : "#2D2D2D";
+      const stepColor = getStepColor(getLanePipeline(l), normalizeStageIndex(l.stage, l));
+      const border = pendingApr ? "#2EC4B6" : l.contextStopped || l.stage === "blocked" ? "#F47067" : isRunning ? stepColor : "#2D2D2D";
       const lPct = Math.min(100, Math.max(0, Number(l.contextPercent) || 0));
       const lr = 13;
       const lCirc = 2 * Math.PI * lr;
@@ -917,7 +995,7 @@ function renderTopology() {
           <rect x="${laneX}" y="${ln.y - 25}" width="400" height="50" rx="8" fill="#1E1E1E" stroke="${border}" stroke-width="${isRunning ? 1.6 : 1.3}"/>
           ${lPct > 0 ? `<circle cx="${laneX + 26}" cy="${ln.y}" r="${lr}" fill="none" stroke="${contextColor(lPct)}" stroke-width="3" stroke-dasharray="${lArc.toFixed(1)} ${lCirc.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${laneX + 26} ${ln.y})"/>` : ""}
           <text x="${laneX + 26}" y="${ln.y + 3.5}" text-anchor="middle" fill="#F3F3F3" font-size="9" font-weight="700">${lPct.toFixed(0)}%</text>
-          ${isRunning ? `<circle class="worker-pulse" cx="${laneX + 54}" cy="${ln.y - 8}" r="3.2" fill="#54B054"/>` : ""}
+          ${isRunning ? `<circle class="worker-pulse" cx="${laneX + 54}" cy="${ln.y - 8}" r="3.2" fill="${stepColor}"/>` : ""}
           <text x="${laneX + (isRunning ? 63 : 50)}" y="${ln.y - 4}" fill="#F3F3F3" font-size="12" font-weight="600">${l.issueNumber ? `#${l.issueNumber} ` : ""}${escapeHtml(titleShort)}</text>
           <text x="${laneX + 50}" y="${ln.y + 13}" fill="#949494" font-size="11">${escapeHtml(l.activeModel)} · ${escapeHtml(l.stage.replaceAll("_", " "))} · ${escapeHtml(l.status)}</text>
           ${pendingApr && pendingApr.kind !== "handoff"

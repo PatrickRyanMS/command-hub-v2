@@ -382,4 +382,85 @@ describe("Phase 2 — Issue Spine, Capability Library, Weekly Updates & Knowledg
     assert.equal(isReviewApproved("Please fix the edge case.\n\nCHANGES REQUESTED"), false);
     assert.equal(isReviewApproved("Verdict: REJECTED"), false);
   });
+
+  it("surfaces environment warnings, pending friction, and Project-to-Hub toolchain escalations to Coordinators", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chv2-p2-ops-"));
+    writeFileSync(join(tmp, "package.json"), JSON.stringify({ name: "demo", dependencies: { foo: "1.0.0" } }));
+    writeFileSync(join(tmp, "package-lock.json"), JSON.stringify({ name: "demo", lockfileVersion: 3 }));
+    const registry = loadModelRoutingConfig();
+    const store = createHubStore(":memory:");
+    store.upsertProject({
+      id: "hub-world",
+      name: "hub-world",
+      repo: "PatrickRyanMS/hub-world",
+      localPath: tmp,
+      category: "work",
+    });
+    store.createApproval({
+      projectId: "hub-world",
+      kind: "permission",
+      title: "Approve shell — Restore dependencies",
+      prompt: "Worker requested npm ci",
+      commandPreview: "npm ci",
+    });
+
+    const captured = [];
+    const fakeAdapter = {
+      name: "fake-sdk",
+      async runTurn({ laneId, systemGuidance, tools }) {
+        captured.push({ laneId, systemGuidance, tools });
+        return { text: "Acknowledged.", usage: { inputTokens: 80, outputTokens: 15 } };
+      },
+      async stopLaneProcess() {
+        return { confirmed: true };
+      },
+    };
+    const runner = createLocalRunner({ store, registry, adapter: fakeAdapter, worktreesRoot: join(tmp, ".wt") });
+    try {
+      await runner.sendCoordinatorMessage({ projectId: "hub-world", content: "Status?" });
+      assert.equal(captured.length, 1);
+      assert.match(captured[0].systemGuidance, /LIVE OPERATIONAL TELEMETRY/);
+      assert.match(captured[0].systemGuidance, /missing_shared_node_modules/);
+      assert.match(captured[0].systemGuidance, /npm ci/);
+
+      // Project Coordinator escalates a toolchain gap to Hub Coordinator (idempotent by title)
+      const escTool = captured[0].tools.find((t) => t.name === "hub_escalate_to_hub");
+      assert.ok(escTool);
+      const e1 = await escTool.handler({
+        title: "Worktrees missing shared node_modules",
+        category: "environment",
+        summary: "Workers keep prompting for npm ci because main checkout lacks node_modules.",
+        suggestedFix: "Add 1-click repo dependency bootstrap.",
+      });
+      const e2 = await escTool.handler({
+        title: "Worktrees missing shared node_modules",
+        category: "environment",
+        summary: "Updated summary with 2nd lane hit.",
+      });
+      assert.equal(e1.escalation.id, e2.escalation.id);
+      assert.equal(store.listHubMessages(10).some((m) => m.role === "system" && /Worktrees missing shared node_modules/.test(m.content)), true);
+
+      // Hub Coordinator sees the open escalation in live telemetry and resolves it
+      await runner.sendCoordinatorMessage({ projectId: "__hub__", content: "Check escalations" });
+      assert.equal(captured.length, 2);
+      assert.match(captured[1].systemGuidance, /Open toolchain escalations \(1\)/);
+      assert.match(captured[1].systemGuidance, /Worktrees missing shared node_modules/);
+
+      const resolveTool = captured[1].tools.find((t) => t.name === "hub_resolve_escalation");
+      assert.ok(resolveTool);
+      const res = await resolveTool.handler({
+        escalationId: e1.escalation.id,
+        resolution: "Installed shared node_modules in main checkout.",
+      });
+      assert.equal(res.resolved, true);
+      assert.equal(store.listToolchainEscalations({ status: "open" }).length, 0);
+      assert.equal(
+        store.listCoordinatorMessages("hub-world", 10).some((m) => m.role === "system" && /Hub Escalation Resolved/.test(m.content)),
+        true,
+      );
+    } finally {
+      store.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

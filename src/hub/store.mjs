@@ -214,6 +214,20 @@ export function createHubStore(dbPath = ":memory:") {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS toolchain_escalations (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      category TEXT NOT NULL DEFAULT 'toolchain',
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      suggested_fix TEXT,
+      status TEXT NOT NULL CHECK(status IN ('open', 'resolved')) DEFAULT 'open',
+      resolution TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
   `);
 
   // Idempotent column migrations for existing .local-preview/hub.sqlite databases
@@ -432,6 +446,91 @@ export function createHubStore(dbPath = ":memory:") {
         detail: row.detail_json ? JSON.parse(row.detail_json) : null,
         createdAt: row.created_at,
       }));
+  }
+
+  function listRecentProjectFriction(projectId = null, limit = 8) {
+    const kinds = [
+      "approval.requested",
+      "permission.rejected",
+      "turn.failed",
+      "lane.escalated",
+      "lane.no_changes",
+      "lane.interrupted",
+      "ship.failed",
+    ];
+    const placeholders = kinds.map(() => "?").join(", ");
+    const sql = projectId
+      ? `SELECT e.*, l.project_id, l.issue_number, l.title AS lane_title
+         FROM lane_events e
+         JOIN lanes l ON l.id = e.lane_id
+         WHERE l.project_id = ? AND e.kind IN (${placeholders})
+         ORDER BY e.created_at DESC LIMIT ?`
+      : `SELECT e.*, l.project_id, l.issue_number, l.title AS lane_title
+         FROM lane_events e
+         JOIN lanes l ON l.id = e.lane_id
+         WHERE e.kind IN (${placeholders})
+         ORDER BY e.created_at DESC LIMIT ?`;
+    const params = projectId ? [projectId, ...kinds, limit] : [...kinds, limit];
+    return db.prepare(sql).all(...params).map((row) => ({
+      id: row.id,
+      laneId: row.lane_id,
+      projectId: row.project_id,
+      issueNumber: row.issue_number,
+      laneTitle: row.lane_title,
+      kind: row.kind,
+      summary: row.summary,
+      detail: row.detail_json ? JSON.parse(row.detail_json) : null,
+      createdAt: row.created_at,
+    }));
+  }
+
+  function createToolchainEscalation({ projectId, category = "toolchain", title, summary, suggestedFix = null }) {
+    const cleanTitle = String(title || "").trim();
+    const ts = nowIso();
+    const existing = db
+      .prepare("SELECT * FROM toolchain_escalations WHERE project_id = ? AND lower(title) = lower(?) AND status = 'open' LIMIT 1")
+      .get(projectId, cleanTitle);
+    if (existing) {
+      db.prepare(`
+        UPDATE toolchain_escalations
+        SET category = ?, summary = ?, suggested_fix = ?, updated_at = ?
+        WHERE id = ?
+      `).run(category, summary, suggestedFix, ts, existing.id);
+      return mapEscalation(db.prepare("SELECT * FROM toolchain_escalations WHERE id = ?").get(existing.id));
+    }
+    const id = `esc-${randomUUID().slice(0, 8)}`;
+    db.prepare(`
+      INSERT INTO toolchain_escalations (id, project_id, category, title, summary, suggested_fix, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+    `).run(id, projectId, category, cleanTitle, summary, suggestedFix, ts, ts);
+    return mapEscalation(db.prepare("SELECT * FROM toolchain_escalations WHERE id = ?").get(id));
+  }
+
+  function listToolchainEscalations({ projectId = null, status = null } = {}) {
+    const where = [];
+    const params = [];
+    if (projectId) {
+      where.push("project_id = ?");
+      params.push(projectId);
+    }
+    if (status) {
+      where.push("status = ?");
+      params.push(status);
+    }
+    const sql = `SELECT * FROM toolchain_escalations ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY updated_at DESC LIMIT 40`;
+    return db.prepare(sql).all(...params).map(mapEscalation);
+  }
+
+  function resolveToolchainEscalation(id, { resolution = "Resolved by Hub Coordinator." } = {}) {
+    const existing = db.prepare("SELECT * FROM toolchain_escalations WHERE id = ?").get(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    db.prepare(`
+      UPDATE toolchain_escalations
+      SET status = 'resolved', resolution = ?, updated_at = ?, resolved_at = ?
+      WHERE id = ?
+    `).run(resolution, ts, ts, id);
+    return mapEscalation(db.prepare("SELECT * FROM toolchain_escalations WHERE id = ?").get(id));
   }
 
   function addCoordinatorMessage({ projectId, role, content, model = null }) {
@@ -942,6 +1041,10 @@ export function createHubStore(dbPath = ":memory:") {
     updateLane,
     addLaneEvent,
     listLaneEvents,
+    listRecentProjectFriction,
+    createToolchainEscalation,
+    listToolchainEscalations,
+    resolveToolchainEscalation,
     addCoordinatorMessage,
     listCoordinatorMessages,
     addHubMessage,
@@ -1037,6 +1140,22 @@ function mapApproval(row) {
     status: row.status,
     decisionNote: row.decision_note,
     createdAt: row.created_at,
+    resolvedAt: row.resolved_at,
+  };
+}
+
+function mapEscalation(row) {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    category: row.category,
+    title: row.title,
+    summary: row.summary,
+    suggestedFix: row.suggested_fix,
+    status: row.status,
+    resolution: row.resolution,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
     resolvedAt: row.resolved_at,
   };
 }

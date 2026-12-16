@@ -2,7 +2,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { classifyWorktreePath, hasShellChainingOrEval, isSafeAutonomousShell } from "../src/runner/copilot-sdk-adapter.mjs";
+import { classifyWorktreePath, createCopilotSdkAdapter, hasShellChainingOrEval, isSafeAutonomousShell } from "../src/runner/copilot-sdk-adapter.mjs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 describe("Autonomous Worktree Shell Policy", () => {
   it("auto-rejects malformed paths while routing clean outside-worktree paths to Needs-You", () => {
@@ -38,6 +41,59 @@ describe("Autonomous Worktree Shell Policy", () => {
     assert.equal(isSafeAutonomousShell("git reset --hard HEAD~1"), false);
     assert.equal(isSafeAutonomousShell("curl https://example.com"), false);
   });
+
+  it("pauses turn inactivity timeout while waiting for human approval in Needs-You", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chv2-timeout-"));
+    try {
+      let permissionHandler = null;
+      const listeners = new Set();
+      const adapter = createCopilotSdkAdapter({
+        stateRoot: tmp,
+        turnTimeoutMs: 60,
+        createClient: () => ({
+          async start() {},
+          async stop() {},
+          async createSession(cfg) {
+            permissionHandler = cfg.onPermissionRequest;
+            return {
+              sessionId: "sess-test-1",
+              on(fn) {
+                listeners.add(fn);
+                return () => listeners.delete(fn);
+              },
+              async send() {
+                const msgId = "m-1";
+                setTimeout(async () => {
+                  for (const fn of listeners) fn({ type: "user.message", data: { messageId: msgId } });
+                  await permissionHandler({ kind: "shell", fullCommandText: "npm ci" });
+                  for (const fn of listeners) fn({ type: "assistant.message", data: { originatingMessageId: msgId, content: "Installed and passed." } });
+                  for (const fn of listeners) fn({ type: "session.idle", data: {} });
+                }, 5);
+                return msgId;
+              },
+              async disconnect() {},
+            };
+          },
+        }),
+      });
+      const res = await adapter.runTurn({
+        laneId: "lane-pause-test",
+        worktreePath: tmp,
+        model: "gpt-6.1-terra",
+        role: "implementation",
+        prompt: "Run tests",
+        requestApproval: async () => {
+          // Wait 2x longer than turnTimeoutMs while paused for human approval
+          await new Promise((r) => setTimeout(r, 140));
+          return { status: "approved" };
+        },
+      });
+      assert.equal(res.text, "Installed and passed.");
+      await adapter.closeAll();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Keyed DOM Reconciliation & Animation Contracts", () => {
@@ -71,5 +127,16 @@ describe("Keyed DOM Reconciliation & Animation Contracts", () => {
     assert.match(cssSource, /\.lane-row-group\.dehydrating \.lane-ring-geometry\s*\{[^}]*scale\(0\.01\)/);
     assert.match(cssSource, /\.spline-hydrating\s*\{/);
     assert.match(cssSource, /\.spline-retracting\s*\{/);
+  });
+
+  it("cross-fades 4-stage pipeline colors in place without restarting card pulse or worker pulse animations", () => {
+    assert.match(appSource, /stepColors:\s*\["#4F8FF7",\s*"#FFB703",\s*"#B07CFF",\s*"#76D947"\]/);
+    assert.match(appSource, /const cardPulseKey = !isNew && !isHydrating && isRunning && !pendingApr \? String\(agentX\) : ""/);
+    assert.match(appSource, /const phaseWaveKey = `\$\{phaseLabel\}:\$\{isRunning && !pendingApr\}`/);
+    assert.match(appSource, /contentGroup\.dataset\.stepCount !== stepCountKey/);
+    assert.match(cssSource, /\.lane-ring-arc\s*\{[^}]*transition:\s*stroke\s+420ms/);
+    assert.match(cssSource, /#layer-splines path\s*\{[^}]*transition:\s*stroke\s+420ms/);
+    assert.match(cssSource, /\.agent-card-pulse\s*\{[^}]*transition:\s*stroke\s+420ms/);
+    assert.match(cssSource, /\.worker-pulse\s*\{[^}]*transition:\s*fill\s+420ms/);
   });
 });

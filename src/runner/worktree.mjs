@@ -1,20 +1,64 @@
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-function linkSharedNodeModules(absRepo, worktreePath) {
+export function linkSharedNodeModules(absRepo, worktreePath) {
   const srcNm = join(absRepo, "node_modules");
   const dstNm = join(worktreePath, "node_modules");
   if (existsSync(srcNm) && !existsSync(dstNm)) {
     try {
       symlinkSync(srcNm, dstNm, "junction");
+      return true;
     } catch {
       // Non-fatal if OS/filesystem disallows junctions
     }
   }
+  return false;
+}
+
+export function isNodeModulesFresh(repoPath) {
+  if (!repoPath) return false;
+  const absRepo = resolve(repoPath);
+  const nmPath = join(absRepo, "node_modules");
+  if (!existsSync(nmPath)) return false;
+  const lockPath = join(absRepo, "package-lock.json");
+  const installedLockPath = join(nmPath, ".package-lock.json");
+  if (existsSync(lockPath) && existsSync(installedLockPath)) {
+    try {
+      const lockMtime = statSync(lockPath).mtimeMs;
+      const installedMtime = statSync(installedLockPath).mtimeMs;
+      if (lockMtime > installedMtime + 2000) return false;
+    } catch {
+      // Ignore stat errors and treat present node_modules as usable
+    }
+  }
+  return true;
+}
+
+export function diagnoseProjectEnvironment(repoPath) {
+  const warnings = [];
+  if (!repoPath || !existsSync(repoPath)) return warnings;
+  const absRepo = resolve(repoPath);
+  const hasPkg = existsSync(join(absRepo, "package.json"));
+  const hasLock = existsSync(join(absRepo, "package-lock.json"));
+  const hasNm = existsSync(join(absRepo, "node_modules"));
+  if (hasPkg && hasLock && !hasNm) {
+    warnings.push({
+      code: "missing_shared_node_modules",
+      summary: `Main repo checkout (${absRepo}) has package-lock.json but no node_modules directory; worker worktrees cannot junction dependencies and will prompt for 'npm ci' in each branch.`,
+      remediation: `Run 'npm ci' once in ${absRepo} so all future worker worktrees automatically junction node_modules.`,
+    });
+  } else if (hasPkg && hasLock && hasNm && !isNodeModulesFresh(absRepo)) {
+    warnings.push({
+      code: "stale_shared_node_modules",
+      summary: `Main repo checkout (${absRepo}) has package-lock.json newer than node_modules/.package-lock.json; worker worktrees may hit missing packages.`,
+      remediation: `Run 'npm ci' once in ${absRepo} to refresh shared dependencies for all worktrees.`,
+    });
+  }
+  return warnings;
 }
 
 function unlinkSharedNodeModules(worktreePath) {

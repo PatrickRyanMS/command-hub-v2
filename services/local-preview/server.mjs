@@ -1,3 +1,4 @@
+import { writeFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadModelRoutingConfig } from "../../src/hub/model-routing.mjs";
@@ -77,7 +78,10 @@ isUrlHostAllowedRef = runner.isUrlHostAllowed;
 const { server, emitSse, closeAllSse } = createHubServer({ store, registry, runner, issueService, previewManager });
 emitRef = emitSse;
 
+const PID_FILE = join(REPO_ROOT, ".local-preview", "server.pid");
+
 server.listen(PORT, HOST, () => {
+  try { writeFileSync(PID_FILE, `${process.pid}\n`, "utf8"); } catch {}
   console.log(`Command Hub v2 listening at http://${HOST}:${PORT}`);
   console.log(`  Runtime: real @github/copilot-sdk`);
   console.log(`  Proving ground project: hub-world (${HUB_WORLD_PATH})`);
@@ -85,6 +89,7 @@ server.listen(PORT, HOST, () => {
 });
 
 async function shutdown() {
+  try { unlinkSync(PID_FILE); } catch {}
   closeAllSse();
   await previewManager.stopAll().catch(() => {});
   await adapter.closeAll().catch(() => {});
