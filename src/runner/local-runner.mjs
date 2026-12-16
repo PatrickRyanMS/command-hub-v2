@@ -375,6 +375,7 @@ export function createLocalRunner({
       .join("\n\n");
 
     const turnPromise = (async () => {
+      let sawFileEdit = false;
       try {
         const result = await adapter.runTurn({
           laneId: lane.id,
@@ -391,6 +392,18 @@ export function createLocalRunner({
             } else if (evt.type === "tool") {
               const label = evt.phase === "start" ? `Running ${evt.toolName}…` : `Finished ${evt.toolName}`;
               broadcast("lane.activity", { laneId: lane.id, text: label });
+              if (evt.phase === "start") {
+                const tName = String(evt.toolName || "").toLowerCase();
+                if (/(create|edit|write|patch)/i.test(tName)) {
+                  sawFileEdit = true;
+                } else if (sawFileEdit && /(powershell|bash|shell|terminal)/i.test(tName)) {
+                  const cur = store.getLane(lane.id);
+                  if (cur && (cur.stage === "build" || cur.stage === "coding")) {
+                    const verifying = store.updateLane(lane.id, { stage: "verify" });
+                    broadcast("lane.updated", verifying);
+                  }
+                }
+              }
             } else if (evt.type === "context" && evt.hostContext) {
               const latest = store.getLane(lane.id);
               if (latest && !latest.contextStopped) {
@@ -477,8 +490,8 @@ export function createLocalRunner({
   async function maybeAutoAdvanceLane(lane, turnText = "") {
     if (!lane || lane.contextStopped || lane.status === "stopped" || !lane.worktreePath) return;
 
-    // 1. After a Build turn finishes with a real non-empty diff -> automatically start cross-family Review.
-    if (lane.stage === "build" || lane.stage === "coding") {
+    // 1. After a Build or Verify turn finishes with a real non-empty diff -> automatically start cross-family Review.
+    if (lane.stage === "build" || lane.stage === "coding" || lane.stage === "verify" || lane.stage === "testing") {
       const diff = await getWorktreeDiff(lane.worktreePath).catch(() => ({ changedFiles: [], diff: "" }));
       if (!diff.changedFiles.length) {
         store.addLaneEvent({
@@ -620,6 +633,8 @@ export function createLocalRunner({
     if (!project) throw new Error(`Unknown project "${lane.projectId}".`);
     if (!lane.worktreePath || !lane.branch) throw new Error("Lane has no isolated worktree to ship.");
 
+    const shipping = store.updateLane(lane.id, { stage: "ship", status: "running" });
+    broadcast("lane.updated", shipping);
     await adapter.stopLaneProcess(lane.id);
     const commitMsg = `${lane.issueNumber ? `Fix #${lane.issueNumber}: ` : ""}${lane.title}`;
     const merged = await commitAndMergeWorktree({

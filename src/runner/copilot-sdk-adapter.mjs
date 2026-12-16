@@ -247,11 +247,11 @@ export function createCopilotSdkAdapter({
           // so workers run `node --test` / `npm test` directly instead of interrupting the operator.
           if (!isReadOnly && request?.kind === "shell") {
             const cmdText = request?.fullCommandText || request?.command || "";
-            if (/^\s*npm\s+ci\b/i.test(cmdText) && existsSync(join(workingDirectory, "node_modules"))) {
+            if (/^\s*npm\s+(?:ci|install|i)(?:\s+--[a-z0-9-]+)*\s*$/i.test(cmdText) && existsSync(join(workingDirectory, "node_modules"))) {
               return {
                 kind: "reject",
                 feedback:
-                  "Dependencies are already linked in node_modules. Do NOT run 'npm ci'—run 'node --test' or 'npm test' directly.",
+                  "Dependencies are already linked in node_modules. Do NOT run 'npm ci' or bare 'npm install'—run 'node --test' or 'npm test' directly.",
               };
             }
             if (hasShellChainingOrEval(cmdText)) {

@@ -26,21 +26,28 @@ const state = {
 
 const WORK_PIPELINES = {
   code: {
-    steps: ["plan", "build", "verify", "review", "ship"],
-    labels: ["Plan", "Build", "Verify", "Review", "Ship"],
+    steps: ["build", "verify", "review", "ship"],
+    labels: ["Build", "Verify", "Review", "Ship"],
+    stepColors: ["#54B054", "#38BDF8", "#479EF5", "#34D399"],
     activeColor: "#479EF5",
   },
   research: {
     steps: ["scan", "read", "report"],
     labels: ["Scan", "Read", "Report"],
+    stepColors: ["#A78BFA", "#A78BFA", "#C4B5FD"],
     activeColor: "#A78BFA",
   },
   triage: {
     steps: ["inspect", "classify", "sync"],
     labels: ["Inspect", "Classify", "Sync"],
+    stepColors: ["#F2B84B", "#F2B84B", "#FCE181"],
     activeColor: "#F2B84B",
   },
 };
+
+function getStepColor(pipeline, stepIdx) {
+  return pipeline?.stepColors?.[stepIdx] || pipeline?.activeColor || "#54B054";
+}
 
 function getLanePipeline(lane) {
   if (lane?.activeRole === "research") return WORK_PIPELINES.research;
@@ -59,12 +66,12 @@ function normalizeStageIndex(stage, lane = null) {
   }
   const map = {
     plan: 0, triage: 0,
-    build: 1, coding: 1,
-    verify: 2, testing: 2,
-    review: 3,
-    ship: 4, ready_to_merge: 4, done: 4,
+    build: 0, coding: 0,
+    verify: 1, testing: 1,
+    review: 2,
+    ship: 3, ready_to_merge: 3, done: 3,
   };
-  return map[stage] ?? 1;
+  return map[stage] ?? 0;
 }
 
 const MODEL_COLORS = ["#479EF5", "#54B054", "#C084FC", "#F2B84B", "#2EC4B6", "#949494"];
@@ -272,16 +279,16 @@ function renderSegmentedIssueRing(cx, cy, stage, stepIdx, blocked, needsYou = fa
     const y1 = cy + r * Math.sin(rad(startDeg));
     const x2 = cx + r * Math.cos(rad(endDeg));
     const y2 = cy + r * Math.sin(rad(endDeg));
-    const isCurrent = i === stepIdx;
+    const isDone = stage === "done";
+    const isCurrent = !isDone && i === stepIdx;
+    const isCompleted = isDone || i < stepIdx;
     const color = blocked && isCurrent
       ? "#F47067"
       : needsYou && isCurrent
         ? "#2EC4B6"
-        : i < stepIdx
-          ? "#54B054"
-          : isCurrent
-            ? (pipeline.activeColor || "#479EF5")
-            : "#5A5A5A";
+        : isCurrent || isCompleted
+          ? getStepColor(pipeline, i)
+          : "#5A5A5A";
     arcs.push(`<path class="lane-ring-arc" d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${color}" stroke-width="4.2" stroke-linecap="round"/>`);
   }
   const label = blocked ? "BLK" : `${Math.min(total, Math.max(1, stepIdx + 1))}/${total}`;
@@ -605,7 +612,8 @@ function renderProjectTopology(project) {
     const isLogOnly = isResearch || isTriage;
     const pendingApr = state.approvals.find((a) => a.status === "pending" && a.laneId === l.id);
     const blocked = l.stage === "blocked" || l.contextStopped;
-    const color = pendingApr ? "#2EC4B6" : blocked ? "#F47067" : isTriage ? "#F2B84B" : isResearch ? "#A78BFA" : l.stage === "review" ? "#479EF5" : "#54B054";
+    const stepColor = getStepColor(row.pipeline, row.stepIdx);
+    const color = pendingApr ? "#2EC4B6" : blocked ? "#F47067" : stepColor;
 
     // Update or create curved Coordinator -> Issue spline and interpolate smoothly in lockstep with row.y
     let pathEl = splinesLayer.querySelector(`path[data-spline-key="${CSS.escape(l.id)}"]`);
@@ -684,7 +692,9 @@ function renderProjectTopology(project) {
                 : hasCompleted
                   ? `✓ Done ${age.text} · ${l.branch || "worktree"}`
                   : `Idle · ${l.branch || "worktree"}`;
-    const statusColor = isRunning ? (isTriage ? "#FCE181" : isResearch ? "#C4B5FD" : "#8CE08C") : pendingApr ? "#70ECE0" : blocked || isFailed ? "#FF9F99" : isNoChanges || age.stale ? "#FCE181" : hasCompleted ? "#8CE08C" : "#949494";
+    const statusColor = isRunning
+      ? color
+      : pendingApr ? "#70ECE0" : blocked || isFailed ? "#FF9F99" : isNoChanges || age.stale ? "#FCE181" : hasCompleted ? "#8CE08C" : "#949494";
 
     // Keep inner .lane-agent-spline, .lane-card-pulse-layer, AND .lane-phase-wave persistent so CSS animations NEVER reset on %/timer refreshes!
     let innerSpline = g.querySelector(".lane-agent-spline");
@@ -736,7 +746,13 @@ function renderProjectTopology(project) {
     }
 
     const phaseLabel = row.pipeline.labels[row.stepIdx] || "";
-    const phaseColor = isTriage ? "#FCE181" : isResearch ? "#C4B5FD" : isRunning && !pendingApr ? "#8CE08C" : "#949494";
+    const phaseColor = pendingApr
+      ? "#70ECE0"
+      : blocked
+        ? "#FF9F99"
+        : isRunning
+          ? color
+          : "#949494";
     const phaseWaveKey = `${phaseLabel}:${isRunning && !pendingApr}:${phaseColor}`;
     if (phaseWaveEl.dataset.waveKey !== phaseWaveKey) {
       phaseWaveEl.dataset.waveKey = phaseWaveKey;
@@ -761,11 +777,11 @@ function renderProjectTopology(project) {
         </g>
         <text class="lane-issue-text" x="${issueX}" y="48" text-anchor="middle" fill="#F3F3F3" font-size="11.5" font-weight="700">${l.issueNumber ? `#${l.issueNumber} ` : ""}${escapeHtml(shortTitle)}</text>
         <g class="lane-agent-card">
-          <rect class="lane-card-shell" x="${agentX}" y="-28" width="410" height="56" rx="8" fill="#1E1E1E" stroke="${pendingApr ? "#2EC4B6" : blocked ? "#F47067" : isTriage ? "#F2B84B" : isResearch ? "#A78BFA" : isRunning ? "#54B054" : age.stale ? "#F2B84B" : "#2D2D2D"}" stroke-width="${isRunning ? 1.8 : 1.4}"/>
+          <rect class="lane-card-shell" x="${agentX}" y="-28" width="410" height="56" rx="8" fill="#1E1E1E" stroke="${pendingApr ? "#2EC4B6" : blocked || isFailed ? "#F47067" : isRunning ? color : age.stale ? "#F2B84B" : "#2D2D2D"}" stroke-width="${isRunning ? 1.8 : 1.4}"/>
           <g class="lane-card-content">
             ${lPct > 0 ? `<circle cx="${agentX + 28}" cy="0" r="${lr}" fill="none" stroke="${contextColor(lPct)}" stroke-width="3" stroke-dasharray="${lArc.toFixed(1)} ${lCirc.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 ${agentX + 28} 0)"/>` : ""}
             <text x="${agentX + 28}" y="3.5" text-anchor="middle" fill="#F3F3F3" font-size="9" font-weight="700">${lPct.toFixed(0)}%</text>
-            ${isRunning ? `<circle class="worker-pulse" cx="${agentX + 58}" cy="-9" r="3.5" fill="${isTriage ? "#F2B84B" : isResearch ? "#A78BFA" : "#54B054"}"/>` : ""}
+            ${isRunning ? `<circle class="worker-pulse" cx="${agentX + 58}" cy="-9" r="3.5" fill="${color}"/>` : ""}
             <text x="${agentX + (isRunning ? 67 : 54)}" y="-5" fill="#F3F3F3" font-size="12" font-weight="700">${escapeHtml(roleLabel)} · ${escapeHtml(l.activeModel)}</text>
             <text x="${agentX + 54}" y="13" fill="${statusColor}" font-size="11">${escapeHtml(statusLine)}</text>
             ${pendingApr && pendingApr.kind !== "handoff"
@@ -987,8 +1003,10 @@ function showIssueStepPopover(laneId, nodeEl) {
   const total = pipeline.labels.length;
   const rows = pipeline.labels.map((label, i) => {
     const mark = blocked && i === idx ? "⬢" : i < idx ? "✓" : i === idx ? "●" : "○";
-    const color = blocked && i === idx ? "var(--danger-fg)" : i < idx ? "var(--ok-fg)" : i === idx ? (lane.activeRole === "triage" ? "#FCE181" : lane.activeRole === "research" ? "#C4B5FD" : "var(--brand-fg)") : "var(--fg-muted)";
-    return `<div style="color:${color}">${mark} ${i + 1}/${total} ${label}${i === idx ? " (current)" : ""}</div>`;
+    const stepColor = getStepColor(pipeline, i);
+    const color = blocked && i === idx ? "var(--danger-fg)" : i < idx ? stepColor : i === idx ? stepColor : "var(--fg-muted)";
+    const style = i === idx ? `color:${color};font-weight:700` : `color:${color}`;
+    return `<div style="${style}">${mark} ${i + 1}/${total} ${label}${i === idx ? " (current)" : ""}</div>`;
   }).join("");
 
   pop.innerHTML = `
@@ -1336,7 +1354,7 @@ function fitGraphToViewport({ animate = true } = {}) {
   const padBottom = 96; // keep clear of bottom legend & zoom controls
   const availW = Math.max(200, vpRect.width - padX * 2);
   const availH = Math.max(180, vpRect.height - padTop - padBottom);
-  const targetScale = Math.round(Math.min(1.05, Math.max(0.55, Math.min(availW / bbox.width, availH / bbox.height))) * 100) / 100;
+  const targetScale = Math.round(Math.min(1.05, Math.max(0.25, Math.min(availW / bbox.width, availH / bbox.height))) * 100) / 100;
   const cx = bbox.x + bbox.width / 2;
   const cy = bbox.y + bbox.height / 2;
   const targetX = Math.round(vpRect.width / 2 - cx * targetScale);
@@ -1533,12 +1551,12 @@ viewport.addEventListener("wheel", (e) => {
   e.preventDefault();
   cancelFitAnim();
   const factor = e.deltaY < 0 ? 1.08 : 0.92;
-  state.pan.scale = Math.min(2, Math.max(0.5, state.pan.scale * factor));
+  state.pan.scale = Math.min(2, Math.max(0.25, state.pan.scale * factor));
   applyGraphTransform();
 }, { passive: false });
 
 $("btn-zoom-in").addEventListener("click", () => { state.pan.scale = Math.min(2, state.pan.scale + 0.15); applyGraphTransform(); });
-$("btn-zoom-out").addEventListener("click", () => { state.pan.scale = Math.max(0.5, state.pan.scale - 0.15); applyGraphTransform(); });
+$("btn-zoom-out").addEventListener("click", () => { state.pan.scale = Math.max(0.25, state.pan.scale - 0.15); applyGraphTransform(); });
 $("btn-zoom-fit").addEventListener("click", () => fitGraphToViewport());
 
 // Hover Popover interactions (anchored cleanly to Project Ring or Issue Step Ring, strictly above all SVG elements)

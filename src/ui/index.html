@@ -85,10 +85,13 @@
         <!-- Window-locked Empty Canvas Hint (waits for lane dehydration to finish before fading in) -->
         <div id="canvas-empty-hint" class="canvas-empty-hint" aria-live="polite"></div>
 
-        <!-- Subtle Pipeline Legend (shown only in Project View to delineate 1/5..5/5 steps) -->
+        <!-- Subtle Pipeline Legend (shown only in Project View to delineate 1/4..4/4 steps) -->
         <div id="pipeline-legend" class="pipeline-legend" hidden>
-          <span class="muted-label">Issue steps (1–5):</span>
-          <span>1 Plan</span><span>·</span><span>2 Build</span><span>·</span><span>3 Verify</span><span>·</span><span>4 Review</span><span>·</span><span>5 Ship</span>
+          <span class="muted-label">Issue steps (1–4):</span>
+          <span><span class="dot" style="background:#54B054;display:inline-block;margin-right:4px"></span>1 Build</span><span>·</span>
+          <span><span class="dot" style="background:#38BDF8;display:inline-block;margin-right:4px"></span>2 Verify</span><span>·</span>
+          <span><span class="dot" style="background:#479EF5;display:inline-block;margin-right:4px"></span>3 Review</span><span>·</span>
+          <span><span class="dot" style="background:#34D399;display:inline-block;margin-right:4px"></span>4 Ship</span>
         </div>
 
         <!-- Floating Pan/Zoom/Fit controls -->
@@ -168,7 +171,7 @@
         <div class="quick-chips" aria-label="Quick coordinator prompts">
           <button type="button" class="chip-btn" data-quick-prompt="Give me a concise status across active lanes.">Status</button>
           <button type="button" class="chip-btn" data-quick-prompt="What should we sequence next? Wait for my go-ahead before dispatching.">Propose next</button>
-          <button type="button" class="chip-btn" data-quick-prompt="Summarize open blockers or review findings.">Blockers</button>
+          <button type="button" class="chip-btn" data-quick-prompt="Yes, looks good — go ahead and proceed with your proposed plan.">Go</button>
         </div>
         <label class="sr-only" for="chat-input">Message coordinator</label>
         <textarea id="chat-input" class="chat-textarea" rows="2" placeholder="Direct coordinator... (Shift+Enter for new line; workers keep running untouched)" required></textarea>
